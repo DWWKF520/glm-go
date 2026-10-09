@@ -19,6 +19,7 @@ import (
 
 	"glm2api/internal/auth"
 	"glm2api/internal/logging"
+	"glm2api/internal/promptctx"
 	"glm2api/internal/tools"
 	"glm2api/internal/translator"
 )
@@ -42,7 +43,7 @@ func (c *Client) StreamChatCompletion(ctx context.Context, payload map[string]an
 		return nil, err
 	}
 
-	response, assistantID, err := c.openChatStream(ctx, payload, c.getPreferredAccountIndex(lease.ticket))
+	response, assistantID, promptTokens, err := c.openChatStream(ctx, payload, c.getPreferredAccountIndex(lease.ticket))
 	if err != nil {
 		lease.Release()
 		return nil, err
@@ -58,6 +59,8 @@ func (c *Client) StreamChatCompletion(ctx context.Context, payload map[string]an
 		c.config.DebugDumpAll,
 		c.logger,
 	)
+	// 入站提示词的估算 token 数，用于回填最终 usage.prompt_tokens
+	accumulator.PromptTokens = promptTokens
 
 	out := make(chan []byte, 32)
 	go func() {
@@ -267,7 +270,9 @@ func (c *Client) continueStream(ctx context.Context, historyID string, preferred
 //  3. 上传消息中引用的图片和文件附件
 //  4. 构建 GLM 请求体（含 meta_data、chat_mode 等）
 //  5. 通过 callWithAccountFailover 发送请求，自动处理忙碌重试
-func (c *Client) openChatStream(ctx context.Context, openaiPayload map[string]any, preferredAccountIndex *int) (*http.Response, string, error) {
+//
+// 返回值：HTTP 响应流、助手 ID、提示词估算 token 数、错误
+func (c *Client) openChatStream(ctx context.Context, openaiPayload map[string]any, preferredAccountIndex *int) (*http.Response, string, int, error) {
 	upstreamModel := openaiPayload["model"].(string)
 	assistantID := c.config.GLMAssistantID
 	filteredTools := c.resolveTools(openaiPayload)
@@ -290,6 +295,9 @@ func (c *Client) openChatStream(ctx context.Context, openaiPayload map[string]an
 		}
 		logging.DebugDump(c.logger, c.config.DebugDumpAll, "附加上传引用后的 GLM messages", convertedMessages)
 	}
+
+	// 统计本次真正发给 GLM 的上下文长度（估算值）
+	promptTokens := promptctx.EstimateGLMMessagesTokens(convertedMessages)
 
 	// 构建 GLM API 请求体
 	requestBody := map[string]any{
@@ -314,7 +322,11 @@ func (c *Client) openChatStream(ctx context.Context, openaiPayload map[string]an
 	}
 
 	bodyBytes, _ := sonic.Marshal(requestBody)
-	c.logger.Info("转发请求", "upstream", upstreamModel, "stream", openaiPayload["stream"])
+	c.logger.Info("转发请求",
+		"upstream", upstreamModel,
+		"stream", openaiPayload["stream"],
+		"prompt_tokens", promptTokens,
+	)
 	logging.DebugDump(c.logger, c.config.DebugDumpAll, "转发到 GLM 的 chat 原始请求体", bodyBytes)
 
 	// 定义请求操作（支持忙碌重试）
@@ -395,11 +407,11 @@ func (c *Client) openChatStream(ctx context.Context, openaiPayload map[string]an
 
 	respAny, err := c.callWithAccountFailover(ctx, fmt.Sprintf("chat:%s", upstreamModel), operation, preferredAccountIndex)
 	if err != nil {
-		return nil, "", err
+		return nil, "", 0, err
 	}
 	resp, ok := respAny.(*http.Response)
 	if !ok || resp == nil {
-		return nil, "", fmt.Errorf("无效的响应类型")
+		return nil, "", 0, fmt.Errorf("无效的响应类型")
 	}
-	return resp, assistantID, nil
+	return resp, assistantID, promptTokens, nil
 }

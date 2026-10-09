@@ -30,6 +30,7 @@ import (
 	"github.com/bytedance/sonic"
 
 	"glm2api/internal/logging"
+	"glm2api/internal/promptctx"
 	"glm2api/internal/tools"
 )
 
@@ -809,6 +810,10 @@ type GLMEventAccumulator struct {
 	ConversationID  string           // GLM 会话 ID（从第一个事件中提取）
 	Created         int64            // 响应创建时间戳（Unix 秒）
 
+	// PromptTokens 本次请求发给 GLM 的提示词 token 数（估算值，见 promptctx 包）。
+	// 由调用方在构造累加器后填入，Finalize 用它回填 usage.prompt_tokens。
+	PromptTokens int
+
 	// parts 管理
 	partsByLogicID            map[string]map[string]any // logic_id → part 数据
 	orderedLogicIDs           []string                  // 按字母序排列的 logic_id 列表
@@ -1178,15 +1183,29 @@ func (a *GLMEventAccumulator) Finalize(status string, lastError map[string]any) 
 				"finish_reason": finishReason,
 			},
 		},
-		"usage": map[string]any{
-			"prompt_tokens":     1,
-			"completion_tokens": 1,
-			"total_tokens":      2,
-		},
+		"usage": a.usage(),
 	}))
 	chunks = append(chunks, "data: [DONE]\n\n")
 	logging.DebugDump(a.Logger, a.DebugEnabled, "GLM SSE finalize 输出", chunks)
 	return chunks
+}
+
+// usage 统计本次请求与响应消耗的 token 数（估算值，见 promptctx 包）
+//
+// prompt 侧取调用方填入的 PromptTokens，即实际发给 GLM 的提示词长度；
+// completion 侧由累积到的正文与推理内容估算。
+// 由文本解析出的工具调用已经包含在 cachedFullText（含 [function_calls] 标记块）中，
+// 不再重复计数；而服务端原生工具调用的参数不经由正文文本下发，需单独计入。
+func (a *GLMEventAccumulator) usage() map[string]any {
+	completion := promptctx.EstimateTokens(a.cachedFullText) + promptctx.EstimateTokens(a.cachedFullReasoning)
+	for _, tc := range a.serverSideToolCalls {
+		completion += promptctx.EstimateJSONTokens(tc["function"])
+	}
+	return promptctx.Usage{
+		PromptTokens:     a.PromptTokens,
+		CompletionTokens: completion,
+		TotalTokens:      a.PromptTokens + completion,
+	}.ToMap()
 }
 
 // GetOrderedParts 返回按 logic_id 排序的 parts 列表

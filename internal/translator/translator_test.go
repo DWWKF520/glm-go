@@ -884,3 +884,42 @@ func TestConsumeEventServerSideToolCallStripsNote(t *testing.T) {
 		t.Errorf("args still contains the note: %q", args)
 	}
 }
+
+// TestFinalizeUsageReflectsEstimatedTokens 验证 usage 回填的是估算出的真实 token 数，
+// 而不是此前硬编码的 1/1/2
+func TestFinalizeUsageReflectsEstimatedTokens(t *testing.T) {
+	acc := NewGLMEventAccumulator("model", "", nil, false, nil)
+	acc.PromptTokens = 128
+
+	const text = "你好，世界 hello world" // 5 个 CJK 字符 + hello(2) + world(2) = 9
+	acc.ConsumeEvent(map[string]any{
+		"conversation_id": "test-conv",
+		"parts": []any{
+			map[string]any{
+				"logic_id": "part1",
+				"content": []any{map[string]any{"type": "text", "text": text}},
+			},
+		},
+	})
+
+	joined := strings.Join(acc.Finalize("finish", nil), "")
+	for _, want := range []string{
+		`"prompt_tokens":128`,
+		`"completion_tokens":9`,
+		`"total_tokens":137`,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("usage 缺少 %s: %s", want, joined)
+		}
+	}
+}
+
+// TestFinalizeUsageWithoutPromptTokens 未计算提示词长度时 prompt 侧为 0，
+// 不应回落到会误导客户端的假数字
+func TestFinalizeUsageWithoutPromptTokens(t *testing.T) {
+	acc := NewGLMEventAccumulator("model", "", nil, false, nil)
+	joined := strings.Join(acc.Finalize("stop", nil), "")
+	if !strings.Contains(joined, `"prompt_tokens":0`) {
+		t.Errorf("expected zero prompt tokens: %s", joined)
+	}
+}
