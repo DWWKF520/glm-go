@@ -5,6 +5,9 @@ FROM golang:1.24-alpine AS builder
 
 WORKDIR /build
 
+# 使用国内 Go 模块代理，避免构建容器内无法访问 proxy.golang.org
+ENV GOPROXY=https://goproxy.cn,direct
+
 # 先只拷贝依赖清单，充分利用 Docker 层缓存：go.mod/go.sum 不变时跳过依赖下载
 COPY go.mod go.sum ./
 RUN go mod download
@@ -13,7 +16,7 @@ RUN go mod download
 # CGO_ENABLED=0：纯静态编译，运行阶段无需 glibc
 # -trimpath -ldflags="-s -w"：去掉路径信息和调试符号，减小体积
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/glm2api ./cmd/server
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/glm2api ./cmd/glm2api
 
 # ==================== 运行阶段 ====================
 FROM alpine:3.21

@@ -55,10 +55,17 @@ Must prefer using the todos tool first.
 # II. Core Constraints
 1.  Use basic tools directly for simple operations, only use Task for complex multi-step tasks
 2.  Call independent tools in parallel whenever possible to improve efficiency
-3.  Paths must be absolute paths, use backslashes in Windows environment (need to be escaped to \\ in JSON)
-4.  Do not invent tools or parameters not listed here
-5.  Reply to user in natural language only after receiving tool results
-6.  如果要创建一个大文件，要分为几次写入，所以要调多次SearchReplace工具。\n`
+3.  File paths MUST be absolute paths. On Windows use backslashes, and every single backslash must be written as exactly TWO backslashes in the JSON (c:\wkf\a.go → "c:\\wkf\\a.go").
+4.  Escaping rule (strictly follow, wrong escaping makes the tool fail and return empty results):
+    - Escape ONLY the backslash (as \\) and the double quote (as \"). Never escape other characters.
+    - WRONG: "c:\wkf\a.go" (single backslash is an invalid JSON escape and silently becomes c:wkf a.go)
+    - WRONG: "c:\\\\wkf\\\\a.go" (four backslashes produce a literal doubled path)
+    - RIGHT: "c:\\wkf\\a.go"
+    - The same applies to regex/pattern parameters: \s, \w, \d must be written as \\s, \\w, \\d.
+5.  Reuse paths exactly as they appear in the "# WORKSPACE" section or in earlier tool results. Never guess, shorten, or invent a path; if a needed path is not known, call Glob/LS first instead of guessing.
+6.  Do not invent tools or parameters not listed here
+7.  Reply to user in natural language only after receiving tool results
+8. 如果要创建一个大文件，要分为几次写入，所以要调多次SearchReplace工具。\n`
 
 // assistantIDPattern 匹配 GLM 助手 ID（24 位以上的小写十六进制字符串）
 var (
@@ -644,6 +651,14 @@ func SanitizeToolCallPayload(toolName string, arguments any, fallbackURL string,
 		var v any
 		if err := sonic.UnmarshalString(s, &v); err == nil {
 			parsedArguments = v
+		} else if fixed := tools.RepairInvalidJSONEscapes(s); fixed != s {
+			// 模型常把 Windows 路径/正则写成非法 JSON 转义（如 c:\wkf 的 \w），
+			// 直接解析会失败并导致整条工具调用被丢弃；修复转义后再试一次。
+			if err := sonic.UnmarshalString(fixed, &v); err == nil {
+				parsedArguments = v
+			} else {
+				return nil
+			}
 		} else {
 			return nil
 		}

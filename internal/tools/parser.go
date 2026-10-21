@@ -130,10 +130,87 @@ func ExtractCallsFromPayload(payload any, startIndex int) []map[string]any {
 	return toolCalls
 }
 
+// RepairInvalidJSONEscapes 修复 JSON 字符串字面量中的非法转义序列。
+//
+// LLM 经常直接输出 Windows 路径或正则表达式而不做 JSON 转义，例如：
+//
+//	{"path":"c:\wkf\Shotwise"}      单个反斜杠（\w、\S 等不是合法 JSON 转义）
+//	{"pattern":"function\s+\w+"}    正则里的 \s \w
+//
+// 这类文本送入 json-repair 或编码器的宽松模式时，反斜杠会被直接吞掉
+// （"c:\wkf\Shotwise" → "c:wkfShotwise"），导致工具执行时路径不存在、
+// 正则语义改变，表现为"工具返回空结果"。
+//
+// 本函数按 JSON 规范扫描字符串字面量，把非法转义 \X 改写为 \\X，
+// 使反斜杠作为普通字符保留。合法转义（\" \\ \/ \b \f \n \r \t \uXXXX）原样保留。
+// 非字符串区域（键、空白、数字等）不做处理。传入合法 JSON 时输出与输入一致。
+func RepairInvalidJSONEscapes(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 16)
+	inString := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			b.WriteByte(c)
+			continue
+		}
+		switch c {
+		case '"':
+			inString = false
+			b.WriteByte(c)
+			continue
+		case '\\':
+			if i+1 >= len(s) {
+				b.WriteByte(c)
+				continue
+			}
+			next := s[i+1]
+			valid := false
+			switch next {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				valid = true
+			case 'u':
+				valid = i+6 <= len(s) && isHexDigits(s[i+2:i+6])
+			}
+			if valid {
+				b.WriteByte(c)
+				b.WriteByte(next)
+				i++
+				continue
+			}
+			// 非法转义：补一个反斜杠，让原字符作为普通字符保留
+			b.WriteString(`\\`)
+			b.WriteByte(next)
+			i++
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// isHexDigits 判断 s 是否全为十六进制数字（用于校验 \uXXXX 转义）。
+func isHexDigits(s string) bool {
+	if len(s) != 4 {
+		return false
+	}
+	for i := 0; i < 4; i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
+}
+
 // TryParseJSON 尝试将文本解析为 JSON 值。
 // 解析层级（层层兜底）：
 //  1. sonic 直接解析（热路径，合法 JSON 零额外开销）
-//  2. 委托 json-repair 库修复 LLM 输出的常见问题：
+//  2. 修复非法转义（如 Windows 路径 c:\wkf 中的 \w）后重新解析
+//  3. 委托 json-repair 库修复 LLM 输出的常见问题：
 //     截断（缺闭合括号/引号）、尾随逗号、单引号、缺引号键、缺逗号、
 //     Python 字面量（True/False/None）、markdown 围栏、前后夹杂多余文本等
 //
@@ -146,6 +223,12 @@ func TryParseJSON(text string) any {
 	var v any
 	if err := sonic.UnmarshalString(stripped, &v); err == nil {
 		return v
+	}
+	// 非法转义修复：保留路径/正则中的反斜杠，避免被 json-repair 吞掉
+	if repaired := RepairInvalidJSONEscapes(stripped); repaired != stripped {
+		if err := sonic.UnmarshalString(repaired, &v); err == nil {
+			return v
+		}
 	}
 	return parseRepairedJSON(stripped)
 }
