@@ -158,6 +158,60 @@ func ExtractTextContent(content any) string {
 	}
 }
 
+// ExtractReasoningContent 从 assistant 消息中提取思考内容。
+// 客户端回传思考内容有三种常见形式，按优先级依次尝试：
+//  1. reasoning_content 字段（GLM / DeepSeek / vLLM 等 OpenAI 兼容扩展）
+//  2. reasoning 字段（部分网关的简写）
+//  3. content 数组中的 thinking / reasoning 类型块（Anthropic 与 AI SDK 风格）
+//
+// 返回去除首尾空白后的思考文本；不存在思考内容时返回空字符串。
+func ExtractReasoningContent(message map[string]any) string {
+	for _, key := range []string{"reasoning_content", "reasoning"} {
+		if s, ok := message[key].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	contentList, ok := message["content"].([]any)
+	if !ok {
+		return ""
+	}
+	var parts []string
+	for _, item := range contentList {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		itemType, _ := m["type"].(string)
+		switch itemType {
+		case "thinking":
+			if t, ok := m["thinking"]; ok && t != nil {
+				parts = append(parts, fmt.Sprintf("%v", t))
+			}
+		case "reasoning":
+			if t, ok := m["text"]; ok && t != nil {
+				parts = append(parts, fmt.Sprintf("%v", t))
+			}
+		}
+	}
+	return strings.TrimSpace(strings.Join(filterEmpty(parts), "\n"))
+}
+
+// joinAssistantSegments 按「思考 → 正文 → 工具调用」的顺序拼接助手消息片段，跳过空片段。
+// 思考内容用 <think> 标签包裹，与正文区分，便于模型在多轮工具调用中延续推理脉络。
+func joinAssistantSegments(reasoning, text, toolBlocks string) string {
+	var parts []string
+	if reasoning != "" {
+		parts = append(parts, "<think>"+reasoning+"</think>")
+	}
+	if text != "" {
+		parts = append(parts, text)
+	}
+	if toolBlocks != "" {
+		parts = append(parts, toolBlocks)
+	}
+	return strings.Join(parts, "\n")
+}
+
 // ExtractFirstURL 从文本中提取第一个 URL
 // 自动去除 URL 尾部常见的标点符号（如句号、逗号、括号等）
 func ExtractFirstURL(text string) string {
@@ -857,6 +911,9 @@ func ConvertMessages(
 
 		// 助手消息：将 OpenAI tool_calls 格式转换为 GLM [function_calls] 格式
 		if role == "assistant" {
+			// 客户端回传的思考内容（reasoning_content / thinking 块）写回上下文，
+			// 与 ZCode 把 reasoning 块放在 assistant content 首位一致，保证多轮推理连续
+			reasoningText := ExtractReasoningContent(message)
 			if _, hasToolCalls := message["tool_calls"]; hasToolCalls {
 				var toolBlocks []string
 				rawToolCalls, _ := message["tool_calls"].([]any)
@@ -898,21 +955,22 @@ func ConvertMessages(
 						}
 					}
 				}
-				// 合并助手文本和工具调用块
+				// 合并思考、助手文本和工具调用块
 				assistantText := strings.TrimSpace(ExtractTextContent(content))
 				block := strings.Join(toolBlocks, "\n")
-				if assistantText == "" && block == "" {
+				content = joinAssistantSegments(reasoningText, assistantText, block)
+				if content == "" {
 					continue
 				}
-				if assistantText != "" && block != "" {
-					content = assistantText + "\n" + block
-				} else if assistantText != "" {
-					content = assistantText
-				} else {
-					content = block
-				}
 			} else if content == nil {
-				continue
+				// 正文为空但保留了思考内容时，仍需写入上下文
+				if reasoningText == "" {
+					continue
+				}
+				content = joinAssistantSegments(reasoningText, "", "")
+			} else if reasoningText != "" {
+				// content 数组（如 thinking + text 块）需要先取出正文再与思考拼接
+				content = joinAssistantSegments(reasoningText, strings.TrimSpace(ExtractTextContent(content)), "")
 			}
 		} else if role == "tool" {
 			// 工具结果消息：转换为 GLM 的 ```tool_result``` 块格式

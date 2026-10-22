@@ -833,6 +833,85 @@ func TestConvertMessagesAnnotatesUserURL(t *testing.T) {
 	}
 }
 
+// TestConvertMessagesIncludesAssistantReasoning 验证助手思考内容被写回上下文提示词，
+// 且位于正文之前，形如 <think>思考</think>\n正文
+func TestConvertMessagesIncludesAssistantReasoning(t *testing.T) {
+	messages := []map[string]any{
+		{"role": "user", "content": "看一下 parser"},
+		{"role": "assistant", "reasoning_content": "先定位解析函数", "content": "已定位到 SplitStreamText"},
+	}
+	result := ConvertMessages(messages, nil, nil)
+	if len(result) != 1 {
+		t.Fatalf("expected 1 message, got %d", len(result))
+	}
+	content, _ := result[0]["content"].([]map[string]any)
+	if len(content) == 0 {
+		t.Fatal("expected content list")
+	}
+	text, _ := content[0]["text"].(string)
+	want := "Assistant: <think>先定位解析函数</think>\n已定位到 SplitStreamText"
+	if !strings.Contains(text, want) {
+		t.Errorf("prompt missing reasoning block %q, got %q", want, text)
+	}
+}
+
+// TestConvertMessagesReasoningFromContentBlocks 验证 content 数组中的 thinking / reasoning 块
+// 与 text 块被分别提取，并按「思考在前、正文在后」的顺序写入上下文
+func TestConvertMessagesReasoningFromContentBlocks(t *testing.T) {
+	messages := []map[string]any{
+		{
+			"role": "assistant",
+			"content": []any{
+				map[string]any{"type": "thinking", "thinking": "思考 A"},
+				map[string]any{"type": "text", "text": "回答 A"},
+				map[string]any{"type": "reasoning", "text": "思考 B"},
+			},
+		},
+	}
+	result := ConvertMessages(messages, nil, nil)
+	content, _ := result[0]["content"].([]map[string]any)
+	text, _ := content[0]["text"].(string)
+	want := "Assistant: <think>思考 A\n思考 B</think>\n回答 A"
+	if !strings.Contains(text, want) {
+		t.Errorf("prompt missing reasoning blocks %q, got %q", want, text)
+	}
+}
+
+// TestConvertMessagesReasoningWithToolCalls 验证带工具调用的助手消息中，
+// 思考内容位于正文与 [function_calls] 块之前
+func TestConvertMessagesReasoningWithToolCalls(t *testing.T) {
+	messages := []map[string]any{
+		{"role": "user", "content": "读一下文件"},
+		{
+			"role":              "assistant",
+			"reasoning_content": "需要先读取",
+			"content":           "我来看一下",
+			"tool_calls": []any{
+				map[string]any{
+					"id":       "call_1",
+					"type":     "function",
+					"function": map[string]any{"name": "Read", "arguments": `{"file_path":"c:\\wkf\\glm-go\\go.mod"}`},
+				},
+			},
+		},
+	}
+	toolsList := []map[string]any{
+		{"type": "function", "function": map[string]any{"name": "Read", "parameters": map[string]any{"type": "object"}}},
+	}
+	result := ConvertMessages(messages, toolsList, nil)
+	content, _ := result[0]["content"].([]map[string]any)
+	text, _ := content[0]["text"].(string)
+	thinkIdx := strings.Index(text, "<think>需要先读取</think>")
+	textIdx := strings.Index(text, "我来看一下")
+	callIdx := strings.Index(text, "[function_calls]")
+	if thinkIdx < 0 || textIdx < 0 || callIdx < 0 {
+		t.Fatalf("prompt missing segment: think=%d text=%d call=%d, got %q", thinkIdx, textIdx, callIdx, text)
+	}
+	if !(thinkIdx < textIdx && textIdx < callIdx) {
+		t.Errorf("segment order wrong: think=%d text=%d call=%d", thinkIdx, textIdx, callIdx)
+	}
+}
+
 // TestSanitizeToolCallPayloadStripsNote 验证工具调用参数中的标注被清除
 func TestSanitizeToolCallPayloadStripsNote(t *testing.T) {
 	arguments := `{"url":"https://example.com/data（你没有联网）"}`
