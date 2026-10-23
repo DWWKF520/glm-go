@@ -658,7 +658,8 @@ func coerceToolCallArgs(args map[string]any, toolName string, toolParamTypes map
 		// 无 schema 或该参数未定义类型：启发式矫正
 		args[k] = coerceParamValueHeuristic(v)
 	}
-	return args
+	// 归一化文件路径中的反斜杠个数（JSON 文本层 1 个/4 个 → 标准 2 个真实单反斜杠）
+	return tools.NormalizePathBackslashes(args)
 }
 
 // SanitizeToolCallPayload 清理单个工具调用的参数
@@ -736,7 +737,8 @@ func SanitizeToolCallPayload(toolName string, arguments any, fallbackURL string,
 		}
 	}
 
-	return cleaned
+	// 归一化文件路径中的反斜杠个数（JSON 文本层 1 个/4 个 → 标准 2 个真实单反斜杠）
+	return tools.NormalizePathBackslashes(cleaned)
 }
 
 // SanitizeToolCalls 批量清理工具调用列表
@@ -768,6 +770,9 @@ func SanitizeToolCalls(toolCalls []map[string]any, fallbackURL string, toolsList
 		if toolName == "" {
 			continue
 		}
+		// 剥离 name 中残留的 [call:] 标记前缀（如 "call:Grep" → "Grep"），
+		// 避免带前缀的工具名下发给客户端后匹配不到工具
+		toolName = tools.NormalizeCallPrefix(toolName)
 		originalArguments := fn["arguments"]
 		originalValue := originalArguments
 		if s, ok := originalArguments.(string); ok {
@@ -1211,6 +1216,12 @@ func (a *GLMEventAccumulator) ConsumeEvent(payload map[string]any) ([]string, st
 							toolName = actualName
 							embeddedArgs = args
 						}
+						// 剥离 name 中残留的 [call:] 标记前缀（如 "call:Grep" → "Grep"），
+						// 否则带前缀的工具名下发给客户端会匹配不到工具
+						if normalized := tools.NormalizeCallPrefix(toolName); normalized != toolName {
+							a.Logger.Info("服务端工具名含 call: 标记前缀，已自动清理", "raw", toolName, "normalized", normalized)
+							toolName = normalized
+						}
 						// GLM 内部的 open_url 工具在 API 层映射为 read
 						if toolName == "finish" {
 							continue
@@ -1234,13 +1245,27 @@ func (a *GLMEventAccumulator) ConsumeEvent(payload map[string]any) ([]string, st
 							// string 类型：先解析为 map，矫正后再序列化
 							var parsed map[string]any
 							if err := sonic.UnmarshalString(s, &parsed); err != nil || parsed == nil {
+								parsed = nil
+								// 非法转义（如路径 c:\wkf 的 \w、正则的 \s）先修复再解析：
+								// 直接走 json-repair 会把反斜杠吞掉，导致路径损坏
+								repairBase := s
+								if fixed := tools.RepairInvalidJSONEscapes(s); fixed != s {
+									repairBase = fixed
+									if err := sonic.UnmarshalString(fixed, &parsed); err == nil && parsed != nil {
+										a.Logger.Warn("服务端工具调用 arguments 含非法转义，已修复",
+											"toolName", toolName, "raw", s, "fixed", fixed)
+									} else {
+										parsed = nil
+									}
+								}
 								// JSON 被截断（上游流中断导致缺少闭合括号等）：尝试补全后重新解析，
 								// 否则原样透传会绕过类型矫正，且非法 JSON 下发给客户端也无法解析
-								parsed = nil
-								if repaired := tools.RepairTruncatedJSON(s); repaired != s {
-									if err := sonic.UnmarshalString(repaired, &parsed); err == nil && parsed != nil {
-										a.Logger.Warn("服务端工具调用 arguments 被截断，已自动补全修复",
-											"toolName", toolName, "raw", s, "repaired", repaired)
+								if parsed == nil {
+									if repaired := tools.RepairTruncatedJSON(repairBase); repaired != repairBase {
+										if err := sonic.UnmarshalString(repaired, &parsed); err == nil && parsed != nil {
+											a.Logger.Warn("服务端工具调用 arguments 被截断，已自动补全修复",
+												"toolName", toolName, "raw", s, "repaired", repaired)
+										}
 									}
 								}
 							}

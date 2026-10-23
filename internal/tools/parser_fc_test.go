@@ -208,6 +208,93 @@ func TestExtractEmbeddedArgsFromName(t *testing.T) {
 	}
 }
 
+// TestNormalizePathBackslashes 验证文件路径参数的反斜杠个数归一化。
+// 用原始字符串表示解析后的真实值：`\\` 是两个真实反斜杠字符。
+func TestNormalizePathBackslashes(t *testing.T) {
+	tests := []struct {
+		name string
+		args map[string]any
+		want map[string]any
+	}{
+		{
+			// 真实场景：JSON 文本 {"path":"C:\\\\wkf\\\\a.txt"} 解析后得到双反斜杠路径
+			name: "路径参数文本层 4 个反斜杠折叠为单个",
+			args: map[string]any{"path": `C:\\wkf\\Shotwise\\a.txt`},
+			want: map[string]any{"path": `C:\wkf\Shotwise\a.txt`},
+		},
+		{
+			name: "已是规范单反斜杠的路径不变",
+			args: map[string]any{"path": `C:\wkf\a.txt`},
+			want: map[string]any{"path": `C:\wkf\a.txt`},
+		},
+		{
+			name: "正则参数不受影响",
+			args: map[string]any{"pattern": `func\\s+\w+`},
+			want: map[string]any{"pattern": `func\\s+\w+`},
+		},
+		{
+			name: "content 内容参数即使以盘符开头也不处理",
+			args: map[string]any{"content": `C:\\a\\b`},
+			want: map[string]any{"content": `C:\\a\\b`},
+		},
+		{
+			name: "数组参数（target_directories）递归处理",
+			args: map[string]any{"target_directories": []any{`D:\\proj\\src`, `/posix/path`}},
+			want: map[string]any{"target_directories": []any{`D:\proj\src`, `/posix/path`}},
+		},
+		{
+			name: "UNC 路径保留开头双反斜杠，其余折叠",
+			args: map[string]any{"path": `\\\\server\\share\\a.txt`},
+			want: map[string]any{"path": `\\server\share\a.txt`},
+		},
+		{
+			name: "参数名无路径语义但值是盘符绝对路径也处理",
+			args: map[string]any{"target": `E:\\out\\x.go`},
+			want: map[string]any{"target": `E:\out\x.go`},
+		},
+		{
+			name: "多行内容不当作路径",
+			args: map[string]any{"file_note": "line1\\line2\nline3"},
+			want: map[string]any{"file_note": "line1\\line2\nline3"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := NormalizePathBackslashes(tt.args)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("NormalizePathBackslashes() = %#v, want %#v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestNormalizeCallPrefix 验证工具名中 [call:] 标记残留的清理逻辑。
+func TestNormalizeCallPrefix(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		// 真实场景：GLM 服务端原生 tool_calls 把 name 输出为 "call:Grep"
+		{name: "纯 call: 前缀", input: "call:Grep", want: "Grep"},
+		{name: "带方括号前缀", input: "[call:Grep", want: "Grep"},
+		{name: "前缀加尾部残留]", input: "call:todo_write]", want: "todo_write"},
+		{name: "重复前缀", input: "call:call:Read", want: "Read"},
+		{name: "前后空白", input: "  call:Grep  ", want: "Grep"},
+		{name: "普通工具名不受影响", input: "Grep", want: "Grep"},
+		{name: "中间含 call: 不剥离", input: "my_call:tool", want: "my_call:tool"},
+		{name: "只有标记本身保留原名", input: "call:]", want: "call:]"},
+		{name: "空字符串", input: "", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := NormalizeCallPrefix(tt.input); got != tt.want {
+				t.Errorf("NormalizeCallPrefix(%q) = %q, want %q", tt.input, got, tt.want)
+			}
+		})
+	}
+}
+
 // TestRepairTruncatedJSON 验证畸形 JSON 的自动修复（委托 json-repair 库）。
 // 采用值比较：库会重建 JSON（键序可能重排），字符串比较无意义。
 func TestRepairTruncatedJSON(t *testing.T) {

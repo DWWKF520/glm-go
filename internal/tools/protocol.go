@@ -211,6 +211,156 @@ func isValidToolName(s string) bool {
 	return true
 }
 
+// NormalizeCallPrefix 清理工具名中残留的 [call:] 标记片段。
+//
+// 模型偶尔会把调用标记的前缀一起写进工具名，例如 GLM 服务端原生 tool_calls
+// 返回 name = "call:Grep"、"[call:Grep"、"call:Grep]" 等，
+// 导致下发给客户端的工具名匹配不到任何工具而执行失败。
+// 此处剥离开头重复的 "[call:" / "call:" 前缀和尾部残留的 "]"，还原真正的工具名。
+// 名称中不含 "call:" 标记时原样返回（仅做首尾空白裁剪）。
+func NormalizeCallPrefix(name string) string {
+	s := strings.TrimSpace(name)
+	if s == "" || !strings.Contains(s, "call:") {
+		return s
+	}
+	cleaned := s
+	// 循环剥离开头可能出现多次的标记前缀
+	for {
+		if strings.HasPrefix(cleaned, "[call:") {
+			cleaned = cleaned[len("[call:"):]
+			continue
+		}
+		if strings.HasPrefix(cleaned, "call:") {
+			cleaned = cleaned[len("call:"):]
+			continue
+		}
+		break
+	}
+	// 剥离尾部残留的闭括号（如 "Grep]"）
+	cleaned = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(cleaned), "]"))
+	// 清理结果为空说明原名只有标记本身，保留原名避免产出空工具名
+	if cleaned == "" {
+		return s
+	}
+	return cleaned
+}
+
+// winAbsLikeRE 匹配以 Windows 盘符开头的路径（C:\ 或 C:/）
+var winAbsLikeRE = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
+
+// pathValueDenylist 内容型参数名：即便值以盘符开头也可能只是正文片段，
+// 不能当作文件路径处理，避免破坏 content 等字符串中的反斜杠
+var pathValueDenylist = map[string]bool{
+	"content": true, "text": true, "old_str": true, "new_str": true,
+	"new_string": true, "code": true, "query": true, "prompt": true,
+	"description": true, "message": true, "command": true, "pattern": true,
+	"instructions": true, "input": true, "output": true, "raw": true,
+}
+
+// NormalizePathBackslashes 归一化工具参数中文件路径的反斜杠个数。
+//
+// 模型输出的 Windows 路径常出现反斜杠个数错误（JSON 文本层面）：
+//   - 1 个：`{"path":"c:\wkf\a"}`（\w 是非法 JSON 转义，解析阶段由
+//     RepairInvalidJSONEscapes 补成 2 个）
+//   - 4 个：`{"path":"c:\\\\wkf\\\\a"}`（合法转义，解析后得到 2 个真实反斜杠，
+//     Windows 虽容忍但非规范写法）
+//
+// 本函数在参数解析完成后执行：对识别为文件路径的字符串值，把连续反斜杠折叠为
+// 1 个真实反斜杠（对应 JSON 文本层的 2 个，即正确转义），UNC 前缀（\\server）
+// 保留 2 个。仅处理识别为路径的值，不触碰 content、正则等含反斜杠的普通字符串。
+//
+// 路径识别规则（满足其一）：
+//  1. 参数名含 path/dir/file/uri/cwd 等路径语义
+//  2. 值以「盘符+分隔符」（C:\ 或 C:/）或 UNC 双反斜杠开头、不含换行、
+//     且参数名不在内容型参数之列
+//
+// 递归处理数组（如 target_directories）与嵌套对象，原地修改并返回 args。
+func NormalizePathBackslashes(args map[string]any) map[string]any {
+	if len(args) == 0 {
+		return args
+	}
+	for k, v := range args {
+		args[k] = normalizePathValue(fmt.Sprintf("%v", k), v)
+	}
+	return args
+}
+
+// normalizePathValue 递归归一化单个参数值，key 为该值对应的参数名。
+// 数组沿用外层参数名（如 target_directories 的元素），
+// 嵌套对象则按子键重新判定。
+func normalizePathValue(key string, v any) any {
+	switch x := v.(type) {
+	case string:
+		if isPathParamValue(key, x) {
+			return collapsePathBackslashes(x)
+		}
+	case []any:
+		for i, e := range x {
+			x[i] = normalizePathValue(key, e)
+		}
+	case map[string]any:
+		for mk, mv := range x {
+			x[mk] = normalizePathValue(fmt.Sprintf("%v", mk), mv)
+		}
+	}
+	return v
+}
+
+// isPathParamValue 判断字符串值是否应按文件路径处理反斜杠归一化。
+// 多行文本和超长字符串（>512）一律视为非路径。
+func isPathParamValue(key string, s string) bool {
+	if s == "" || len(s) > 512 || strings.ContainsAny(s, "\r\n") {
+		return false
+	}
+	k := strings.ToLower(strings.TrimSpace(key))
+	// 参数名带路径语义：path/file_path/filepath/target_paths/dir/directory/uri/cwd 等
+	if strings.Contains(k, "path") || strings.Contains(k, "dir") || strings.Contains(k, "file") ||
+		k == "uri" || k == "cwd" || strings.HasSuffix(k, "dir") {
+		return true
+	}
+	// 内容型参数不做值形态判定，防止误伤正文里的路径片段
+	if pathValueDenylist[k] {
+		return false
+	}
+	// 值本身是盘符绝对路径或 UNC 路径
+	return winAbsLikeRE.MatchString(s) || strings.HasPrefix(s, `\\`)
+}
+
+// collapsePathBackslashes 把路径中的连续反斜杠折叠为规范形式：
+// 开头的 UNC 前缀（≥2 个）保留 2 个，其余位置的连续反斜杠一律折叠为 1 个。
+// 无连续反斜杠时原样返回。
+func collapsePathBackslashes(s string) string {
+	if !strings.Contains(s, `\\`) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	i := 0
+	for i < len(s) && s[i] == '\\' {
+		i++
+	}
+	// 开头段：UNC 形式保留 2 个，单个反斜杠原样保留
+	switch {
+	case i >= 2:
+		b.WriteString(`\\`)
+	case i == 1:
+		b.WriteByte('\\')
+	}
+	// 其余部分：连续反斜杠折叠为 1 个
+	for i < len(s) {
+		if s[i] == '\\' {
+			for i < len(s) && s[i] == '\\' {
+				i++
+			}
+			b.WriteByte('\\')
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
 // splitToolAndParamName 从 "ToolNameparamName" 形式的字符串中分离工具名和参数名。
 // 优先用 knownToolNames 做最长前缀匹配；无匹配时使用启发式：
 // 查找首个从大写转小写的位置（驼峰边界），如 "TodoWritetodos" → "TodoWrite" + "todos"。
