@@ -1365,9 +1365,12 @@ func (a *GLMEventAccumulator) ConsumeEvent(payload map[string]any) ([]string, st
 //
 // wkf
 func (a *GLMEventAccumulator) Finalize(status string, lastError map[string]any) []string {
-	// 刷新工具解析器，获取解析出的工具调用
-	jsonToolCalls := a.toolParser.Flush()
-	a.Logger.Info("finalize: tool parser flush", "jsonToolCalls", jsonToolCalls)
+	// 刷新工具解析器，获取解析出的工具调用和尚未下发的剩余文本
+	tailText, jsonToolCalls := a.toolParser.Flush()
+	a.Logger.Info("finalize: tool parser flush",
+		"tailTextLen", len(tailText),
+		"jsonToolCalls", jsonToolCalls,
+	)
 	jsonToolCalls = SanitizeToolCalls(jsonToolCalls, a.FallbackToolURL, a.ToolsList)
 	// 兜底：模型有时会把工具调用输出在思考内容（think）里而正文（text）为空，
 	// 此时常规文本解析得不到任何调用；若不回退到推理内容中提取，
@@ -1415,6 +1418,28 @@ func (a *GLMEventAccumulator) Finalize(status string, lastError map[string]any) 
 				},
 			}))
 		}
+	}
+
+	// 补发 toolParser 在流末尾缓存、尚未下发的正文。
+	// 典型场景：响应以未闭合或无法解析的 [function_calls] 块结尾时，正文会一直留在
+	// PendingText 中；此前 Flush 只返回工具调用并清空 PendingText，导致这段正文丢失，
+	// 客户端只能收到 reasoning_content（有思考但无正文）。
+	// 存在工具调用时不补发，避免正文与 tool_calls 混排（与旧实现行为一致）。
+	if tailText != "" && len(allToolCalls) == 0 {
+		deltaPayload := map[string]any{"content": tailText}
+		if !a.emittedRole {
+			deltaPayload["role"] = "assistant"
+			a.emittedRole = true
+		}
+		chunks = append(chunks, a.chunkJSON(map[string]any{
+			"choices": []map[string]any{
+				{
+					"index":         0,
+					"delta":         deltaPayload,
+					"finish_reason": nil,
+				},
+			},
+		}))
 	}
 
 	// 输出所有工具调用 chunks

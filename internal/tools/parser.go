@@ -730,29 +730,35 @@ func (p *StreamingToolParser) Consume(chunk string) string {
 }
 
 // Flush 刷新解析器中剩余的所有文本，在流式响应结束时调用。
-// 返回完整的工具调用列表。
-// 如果工具调用已完成，直接返回已收集的结果。
+// 返回尚未下发的可见文本和完整的工具调用列表。
+// 如果工具调用已完成，直接返回已收集的结果（此时剩余文本按协议视为工具调用后的多余内容，不再下发）。
 // 否则对剩余文本做最终解析（final=true），并尝试从不完整块中挽救工具调用。
-func (p *StreamingToolParser) Flush() []map[string]any {
+// 注意：SplitStreamText 返回的可见文本必须一并返回给调用方，否则当响应以
+// 未闭合/无法解析的 [function_calls] 块等内容结尾时，这段正文会随 PendingText 一起被丢弃，
+// 表现为客户端只收到 reasoning_content 而没有 content。
+func (p *StreamingToolParser) Flush() (string, []map[string]any) {
 	if p._toolCallCompleted {
-		return p.ToolCalls
+		return "", p.ToolCalls
 	}
 	// final=true：SplitStreamText 内部已会从不完整块中挽救工具调用
-	_, remainder, parsedCalls := SplitStreamText(p.PendingText, true)
+	visible, remainder, parsedCalls := SplitStreamText(p.PendingText, true)
 	p.ToolCalls = append(p.ToolCalls, parsedCalls...)
 	if len(parsedCalls) > 0 {
 		p._toolCallCompleted = true
 	}
-	// SplitStreamText 未解析出工具调用时，对剩余的不完整文本再做一次挽救尝试
+	// 未能挽救为工具调用的剩余文本仍需作为正文返回，避免随 PendingText 一起丢弃
+	tail := ""
 	if remainder != "" && !p._toolCallCompleted {
 		salvaged := SalvageIncompleteBlock(remainder, p.ToolCalls)
 		if len(salvaged) > 0 {
 			p.ToolCalls = append(p.ToolCalls, salvaged...)
 			p._toolCallCompleted = true
+		} else {
+			tail = remainder
 		}
 	}
 	p.PendingText = ""
-	return p.ToolCalls
+	return strings.TrimSpace(visible + tail), p.ToolCalls
 }
 
 // IsToolCallCompleted 返回解析器是否已经识别到至少一个完整的工具调用。
