@@ -105,32 +105,6 @@ func AnnotateNoInternet(text string) string {
 	})
 }
 
-// StripNoInternetNote 清除文本中的 "（你未联网，要使用search相关工具）" 标注（含半角括号变体）。
-//
-// 用于出站转换：模型偶尔会把提示词中的标注原样复制进工具调用参数
-// （如 url、file_path），返回给客户端前必须清除，避免污染真实参数值。
-func StripNoInternetNote(s string) string {
-	if !strings.Contains(s, "你未联网，要使用search相关工具") {
-		return s
-	}
-	r := strings.NewReplacer(
-		"（你未联网，要使用search相关工具）", "",
-		"(你未联网，要使用search相关工具)", "",
-		"（你未联网，要使用search相关工具)", "",
-		"(你未联网，要使用search相关工具）", "",
-	)
-	return strings.TrimSpace(r.Replace(s))
-}
-
-// stripNoInternetNoteArgs 清除参数 map 中所有字符串值里的 "（你未联网，要使用search相关工具）" 标注。
-func stripNoInternetNoteArgs(args map[string]any) {
-	for k, v := range args {
-		if s, ok := v.(string); ok {
-			args[k] = StripNoInternetNote(s)
-		}
-	}
-}
-
 func ExtractTextContent(content any) string {
 	switch v := content.(type) {
 	case string:
@@ -750,9 +724,6 @@ func SanitizeToolCallPayload(toolName string, arguments any, fallbackURL string,
 		}
 	}
 
-	// 清除模型复制进参数的 "（你未联网，要使用search相关工具）" 标注
-	stripNoInternetNoteArgs(cleaned)
-
 	// 根据工具 schema 矫正参数类型（如字符串 "5" → 数字 5）
 	if len(paramTypes) > 0 {
 		for k, v := range cleaned {
@@ -1274,16 +1245,12 @@ func (a *GLMEventAccumulator) ConsumeEvent(payload map[string]any) ([]string, st
 								}
 							}
 							if parsed != nil {
-								// 清除模型复制进参数的 "（你未联网，要使用search相关工具）" 标注
-								stripNoInternetNoteArgs(parsed)
 								argsStr = tools.SafeJSONDumpsCompact(coerceToolCallArgs(parsed, toolName, toolParamTypes))
 							} else {
-								argsStr = StripNoInternetNote(s)
+								argsStr = s
 							}
 						} else if argsMap, ok := arguments.(map[string]any); ok {
 							// map 类型：直接矫正
-							// 清除模型复制进参数的 "（你未联网，要使用search相关工具）" 标注
-							stripNoInternetNoteArgs(argsMap)
 							argsStr = tools.SafeJSONDumpsCompact(coerceToolCallArgs(argsMap, toolName, toolParamTypes))
 						} else if arguments != nil {
 							// 其他类型（如数字、布尔）：直接序列化
