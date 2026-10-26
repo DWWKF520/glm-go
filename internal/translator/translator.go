@@ -65,7 +65,8 @@ Must prefer using the todos tool first.
 5.  Reuse paths exactly as they appear in the "# WORKSPACE" section or in earlier tool results. Never guess, shorten, or invent a path; if a needed path is not known, call Glob/LS first instead of guessing.
 6.  Do not invent tools or parameters not listed here
 7.  Reply to user in natural language only after receiving tool results
-8. 如果要创建一个大文件，要分为几次写入，所以要调多次SearchReplace工具。\n`
+8.  如果要创建一个大文件，要分为几次写入，所以要调多次SearchReplace工具。\n
+9.  Parameters must be ONE JSON object right after the tool name: [call:name]{"a":1,"b":2}[/call]. Never use <arg_key>/<arg_value>, <parameter> or any other XML parameter tags, and never mix JSON with XML.`
 
 // assistantIDPattern 匹配 GLM 助手 ID（24 位以上的小写十六进制字符串）
 var (
@@ -80,30 +81,6 @@ var (
 	// ImageRefRE 匹配 [image:url] 格式的图片引用标记
 	ImageRefRE = regexp.MustCompile(`\[image:[^\]]+\]`)
 )
-
-var (
-	// noInternetNote 追加到提示词中链接后的标注，提示 GLM 模型自身无法联网访问这些资源
-	noInternetNote = "（你未联网，要使用search相关工具）"
-	// urlOrNotePattern 匹配 URL（末尾可选组用于吞掉已存在的标注，保证重复转换时不会叠加标注）
-	urlOrNotePattern = regexp.MustCompile(`https?://[^\s<>()"']+(?:（你未联网，要使用search相关工具）)?`)
-)
-
-// AnnotateNoInternet 在文本中的链接后追加 "（你未联网，要使用search相关工具）" 标注。
-//
-// 用于入站转换：GLM 无法联网，用户消息中的 URL 若不加说明，
-// 模型可能尝试直接"访问"或编造其内容；追加标注可明确提示模型这些资源
-// 需要通过工具处理或让用户提供内容。已带标注的匹配不再重复追加（幂等）。
-func AnnotateNoInternet(text string) string {
-	if text == "" || !urlOrNotePattern.MatchString(text) {
-		return text
-	}
-	return urlOrNotePattern.ReplaceAllStringFunc(text, func(m string) string {
-		if strings.HasSuffix(m, noInternetNote) {
-			return m
-		}
-		return m + noInternetNote
-	})
-}
 
 func ExtractTextContent(content any) string {
 	switch v := content.(type) {
@@ -880,9 +857,6 @@ func ConvertMessages(
 			if currentURL != "" {
 				latestUserURL = currentURL
 			}
-			// 在链接和文件路径后追加 "（你未联网，要使用search相关工具）" 标注
-			// （必须在提取 URL 之后进行，避免标注污染 fallback URL）
-			content = AnnotateNoInternet(currentText)
 		}
 
 		// 助手消息：将 OpenAI tool_calls 格式转换为 GLM [function_calls] 格式

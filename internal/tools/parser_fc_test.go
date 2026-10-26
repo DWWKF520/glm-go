@@ -119,6 +119,107 @@ func TestStreamingToolParser_FunctionCalls(t *testing.T) {
 	}
 }
 
+// TestParseToolCallsFromText_ArgKeyValue 验证模型把 JSON 参数写成一半后
+// 改写成 <arg_key>/<arg_value> 参数对的混合格式仍能被解析（真实场景）。
+func TestParseToolCallsFromText_ArgKeyValue(t *testing.T) {
+	tests := []struct {
+		name      string
+		input     string
+		wantName  string
+		wantArgs  map[string]any
+		wantCalls int
+	}{
+		{
+			name: "JSON 被截断后接 XML 参数对（无闭合标签）",
+			input: "[function_calls] [call:Bash]{\"command\":\"cd /home/wkf/Shotwise/server-go && go.exe build ./... " +
+				"&& echo VET_OK</arg_value><arg_key>description</arg_key><arg_value>Build server-go module with go.exe</arg_value>" +
+				"<arg_key>timeout</arg_key><arg_value>300000</arg_value> 看一下这种能不能修复，就是将提取<arg_key></arg_key>",
+			wantName:  "Bash",
+			wantCalls: 1,
+			wantArgs: map[string]any{
+				"command":     "cd /home/wkf/Shotwise/server-go && go.exe build ./... && echo VET_OK",
+				"description": "Build server-go module with go.exe",
+				"timeout":     "300000",
+			},
+		},
+		{
+			name:      "完整块中仅 XML 参数对",
+			input:     "[function_calls]\n[call:Read]<arg_key>file_path</arg_key><arg_value>/tmp/a.txt</arg_value>[/call]\n[/function_calls]",
+			wantName:  "Read",
+			wantCalls: 1,
+			wantArgs:  map[string]any{"file_path": "/tmp/a.txt"},
+		},
+		{
+			name:      "完整 JSON 后追加 XML 参数对",
+			input:     "[function_calls][call:Grep]{\"pattern\":\"foo\"}<arg_key>path</arg_key><arg_value>/src</arg_value>[/call][/function_calls]",
+			wantName:  "Grep",
+			wantCalls: 1,
+			wantArgs:  map[string]any{"pattern": "foo", "path": "/src"},
+		},
+		{
+			name:      "JSON 字符串内的 XML 标签不被当作参数",
+			input:     "[function_calls][call:Write]{\"content\":\"use <arg_key>x</arg_key><arg_value>y</arg_value>\"}[/call][/function_calls]",
+			wantName:  "Write",
+			wantCalls: 1,
+			wantArgs:  map[string]any{"content": "use <arg_key>x</arg_key><arg_value>y</arg_value>"},
+		},
+		{
+			name:      "空参数调用不受影响",
+			input:     "[function_calls][call:Ping]{}[/call][/function_calls]",
+			wantName:  "Ping",
+			wantCalls: 1,
+			wantArgs:  map[string]any{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cleaned, calls := ParseToolCallsFromText(tt.input)
+			if len(calls) != tt.wantCalls {
+				t.Fatalf("got %d calls, want %d", len(calls), tt.wantCalls)
+			}
+			fn, _ := calls[0]["function"].(map[string]any)
+			if fn == nil {
+				t.Fatal("function field missing")
+			}
+			if fn["name"] != tt.wantName {
+				t.Errorf("name = %v, want %v", fn["name"], tt.wantName)
+			}
+			var gotArgs map[string]any
+			if err := sonic.UnmarshalString(fn["arguments"].(string), &gotArgs); err != nil {
+				t.Fatalf("arguments is not valid JSON: %v", fn["arguments"])
+			}
+			if !reflect.DeepEqual(gotArgs, tt.wantArgs) {
+				t.Errorf("args = %#v, want %#v", gotArgs, tt.wantArgs)
+			}
+			if strings.Contains(cleaned, "[function_calls]") || strings.Contains(cleaned, "<arg_key>") {
+				t.Errorf("cleaned text should not contain tool markers: %q", cleaned)
+			}
+		})
+	}
+}
+
+// TestSplitStreamText_ArgKeyValueSalvage 验证流式收尾时能从混合格式中挽救调用。
+func TestSplitStreamText_ArgKeyValueSalvage(t *testing.T) {
+	input := "text [function_calls]\n[call:Bash]{\"command\":\"go build" +
+		"</arg_value><arg_key>timeout</arg_key><arg_value>30</arg_value>"
+	visible, _, calls := SplitStreamText(input, true)
+	if len(calls) != 1 {
+		t.Fatalf("got %d calls, want 1", len(calls))
+	}
+	fn, _ := calls[0]["function"].(map[string]any)
+	var args map[string]any
+	if err := sonic.UnmarshalString(fn["arguments"].(string), &args); err != nil {
+		t.Fatalf("arguments is not valid JSON: %v", fn["arguments"])
+	}
+	if args["command"] != "go build" || args["timeout"] != "30" {
+		t.Errorf("args = %#v, want command=go build timeout=30", args)
+	}
+	if visible != "text " {
+		t.Errorf("visible = %q, want %q", visible, "text ")
+	}
+}
+
 func TestParseToolCallsFromText_FunctionCalls(t *testing.T) {
 	text := "Some text [function_calls]\n[call:Skill]{\"name\":\"report-page\"}[/call]\n[/function_calls] end"
 	cleaned, calls := ParseToolCallsFromText(text)
@@ -127,6 +228,80 @@ func TestParseToolCallsFromText_FunctionCalls(t *testing.T) {
 	}
 	if strings.Contains(cleaned, "[function_calls]") {
 		t.Errorf("cleaned text should not contain [function_calls]: %s", cleaned)
+	}
+}
+
+// TestParseToolCallsFromText_BareCallMangledKey 验证真实退化格式：
+// 省略 [function_calls] 外壳，且首个参数键写成 `{"command` 后被 </arg_value> 截断，
+// 其后才用 <arg_key>/<arg_value> 写剩余参数。
+func TestParseToolCallsFromText_BareCallMangledKey(t *testing.T) {
+	cmd := `grep -rn "AssetSidebar" /home/wkf/Shotwise/frontend/src -l --include=".tsx" --include=".ts"; echo ---; grep -rln "AssetSidebar" /home/wkf/Shotwise/frontend/src --include="*.test.tsx"`
+	input := "[call:Bash]{\"command</arg_value><arg_value>" + cmd + "</arg_value>" +
+		"<arg_key>description</arg_key><arg_value>Find usages and tests of AssetSidebar</arg_value>"
+
+	cleaned, calls := ParseToolCallsFromText(input)
+	if len(calls) != 1 {
+		t.Fatalf("got %d calls, want 1", len(calls))
+	}
+	fn, _ := calls[0]["function"].(map[string]any)
+	if fn == nil || fn["name"] != "Bash" {
+		t.Fatalf("function = %#v, want name Bash", fn)
+	}
+	var args map[string]any
+	if err := sonic.UnmarshalString(fn["arguments"].(string), &args); err != nil {
+		t.Fatalf("arguments is not valid JSON: %v", fn["arguments"])
+	}
+	if args["command"] != cmd {
+		t.Errorf("command = %q, want %q", args["command"], cmd)
+	}
+	if args["description"] != "Find usages and tests of AssetSidebar" {
+		t.Errorf("description = %q", args["description"])
+	}
+	if strings.Contains(cleaned, "[call:") {
+		t.Errorf("cleaned text should not contain call markers: %q", cleaned)
+	}
+}
+
+// TestSplitStreamText_BareCallSalvage 验证流式收尾时能挽救缺少外壳的调用。
+func TestSplitStreamText_BareCallSalvage(t *testing.T) {
+	input := "text\n[call:Bash]{\"command\":\"go build</arg_value><arg_key>timeout</arg_key><arg_value>30</arg_value>"
+	visible, _, calls := SplitStreamText(input, true)
+	if len(calls) != 1 {
+		t.Fatalf("got %d calls, want 1", len(calls))
+	}
+	fn, _ := calls[0]["function"].(map[string]any)
+	var args map[string]any
+	if err := sonic.UnmarshalString(fn["arguments"].(string), &args); err != nil {
+		t.Fatalf("arguments is not valid JSON: %v", fn["arguments"])
+	}
+	if args["command"] != "go build" || args["timeout"] != "30" {
+		t.Errorf("args = %#v, want command=go build timeout=30", args)
+	}
+	if visible != "text\n" {
+		t.Errorf("visible = %q, want %q", visible, "text\n")
+	}
+}
+
+// TestFindBareCallStart_Guard 验证正文中顺带提及的 [call:xxx] 不会被误判为调用。
+func TestFindBareCallStart_Guard(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  bool
+	}{
+		{name: "行首且紧跟 JSON", input: "[call:Bash]{\"command\":\"ls\"}", want: true},
+		{name: "缩进行首且紧跟 XML", input: "  [call:Bash]<arg_key>command</arg_key>", want: true},
+		{name: "正文中间提及", input: "运行 [call:Bash]{\"command\":\"ls\"} 即可", want: false},
+		{name: "代码块内示例", input: "```\n[call:Bash]{\"command\":\"ls\"}\n```", want: false},
+		{name: "行首但后面是文字", input: "[call:Bash] 的用法如下", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := FindBareCallStart(tt.input, 0) != nil
+			if got != tt.want {
+				t.Errorf("FindBareCallStart(%q) found = %v, want %v", tt.input, got, tt.want)
+			}
+		})
 	}
 }
 

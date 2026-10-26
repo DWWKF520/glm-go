@@ -696,6 +696,7 @@ func ToolsToPrompt(tools []map[string]any, serverSideToolNames map[string]bool, 
 
 	parts := []string{
 		"# TOOL SCHEMAS",
+		"你当前未联网，无法使用open工具，请用read工具读取文件内容",
 		strings.Join(toolSchemas, "\n\n"),
 	}
 	var filtered []string

@@ -45,6 +45,67 @@ var (
 
 var toolParserLogger = slog.Default().With("logger", "glm2api.tool_parser")
 
+// FindBareCallStart 从 text 的 from 位置开始，查找"缺少 [function_calls] 外壳"的 [call:name] 标记。
+//
+// 模型偶尔会省掉外层包裹，直接输出 [call:Bash]{"command":"..."}（甚至没有 [/call]）。
+// 该退化格式不匹配 [function_calls] 解析路径，表现为"模型没有发起工具调用"。
+//
+// 为避免把正文里顺带提到的 [call:xxx] 误判成调用，只有同时满足以下条件才认定：
+//  1. 标记不在 ``` 代码块内；
+//  2. 标记位于行首（允许前置空格/制表符）；
+//  3. 标记之后（跳过空白）紧跟 '{' 或 '<'，即参数开始。
+//
+// 返回标记的 [start, end) 位置；未找到返回 nil。
+func FindBareCallStart(text string, from int) []int {
+	if from < 0 || from >= len(text) {
+		return nil
+	}
+	fences := AnyFencePattern.FindAllStringIndex(text, -1)
+	inFence := func(pos int) bool {
+		for _, f := range fences {
+			if pos >= f[0] && pos < f[1] {
+				return true
+			}
+		}
+		return false
+	}
+	for from < len(text) {
+		loc := CallItemStartPattern.FindStringIndex(text[from:])
+		if loc == nil {
+			return nil
+		}
+		start, end := from+loc[0], from+loc[1]
+		from = start + 1
+		if inFence(start) || !isLineStart(text, start) {
+			continue
+		}
+		pos := end
+		for pos < len(text) && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n') {
+			pos++
+		}
+		if pos < len(text) && (text[pos] == '{' || text[pos] == '<') {
+			return []int{start, end}
+		}
+	}
+	return nil
+}
+
+// isLineStart 判断 pos 之前是否只有行首空白。
+func isLineStart(text string, pos int) bool {
+	for i := pos - 1; i >= 0; i-- {
+		switch text[i] {
+		case ' ', '\t', '\r':
+			continue
+		case '\n':
+			return true
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+
 // FindFenceClose 从 text 的 start 位置开始，查找最早的 ``` 代码块闭合标记。
 // 返回两个值：闭合标记在原文中的起始位置，以及闭合标记的字节长度。
 // 长度为 4 表示 "\n```" 形式（换行+反引号），长度为 3 表示裸 "```" 形式。
@@ -442,60 +503,22 @@ func ExtractFencedBlocks(text string) ([][2]int, []map[string]any) {
 		bodyStart, bodyEnd := m[2], m[3]
 		body := text[bodyStart:bodyEnd]
 
-		cursor := 0
-		for cursor < len(body) {
-			callStart := CallItemStartPattern.FindAllStringSubmatchIndex(body[cursor:], 1)
-			if callStart == nil {
-				break
-			}
-			// callStart[0][2]=name起始, callStart[0][3]=name结束
-			nameStart := cursor + callStart[0][2]
-			nameEnd := cursor + callStart[0][3]
-			name := strings.TrimSpace(body[nameStart:nameEnd])
-			argsStartPos := cursor + callStart[0][1]
-
-			argsStr, argsEnd := ExtractCallArgsBalanced(body[argsStartPos:])
-			if argsStr == "" {
-				// 没有找到 JSON，尝试找 [/call] 作为回退
-				closeTag := strings.Index(body[argsStartPos:], "[/call]")
-				if closeTag == -1 {
-					break
-				}
-				cursor = argsStartPos + closeTag + len("[/call]")
-				continue
-			}
-
-			if name == "" {
-				cursor = argsStartPos + argsEnd
-				continue
-			}
-
-			argsDict := TryParseJSON(argsStr)
-			if argsDict == nil {
-				argsDict = map[string]any{}
-			}
-			argsMap, ok := argsDict.(map[string]any)
-			if !ok {
-				argsMap = map[string]any{"value": argsDict}
-			}
-
-			tc := BuildToolCall(name, argsMap, len(toolCalls))
-			toolCalls = append(toolCalls, tc)
-
-			// 查找 [/call] 结束标签
-			endPos := argsStartPos + argsEnd
-			closeTagIdx := strings.Index(body[endPos:], "[/call]")
-			if closeTagIdx != -1 {
-				cursor = endPos + closeTagIdx + len("[/call]")
-			} else {
-				cursor = endPos
-			}
-		}
+		toolCalls = append(toolCalls, parseCallItems(body, len(toolCalls))...)
 
 		// 始终消费整个 fence
 		spans = append(spans, [2]int{m[0], m[1]})
 	}
 
+	// 兼容退化格式：模型省略 [function_calls] 外壳，直接输出 [call:name]{...}（甚至没有 [/call]）
+	if len(toolCalls) == 0 {
+		if loc := FindBareCallStart(text, 0); loc != nil {
+			calls, consumed := parseCallItemsFrom(text[loc[0]:], 0)
+			if len(calls) > 0 && consumed > 0 {
+				toolCalls = append(toolCalls, calls...)
+				spans = append(spans, [2]int{loc[0], loc[0] + consumed})
+			}
+		}
+	}
 	// 然后解析 ```tool_code 块（旧格式支持）
 	matches := ToolCodeFencePattern.FindAllStringSubmatchIndex(text, -1)
 	for _, m := range matches {
@@ -780,6 +803,20 @@ func (p *StreamingToolParser) SetToolCallCompleted() {
 // 返回 (可见文本部分, 需要缓存的剩余文本, 本次解析出的工具调用列表)
 func SplitStreamText(text string, final bool) (string, string, []map[string]any) {
 	var visibleParts []string
+
+	// 兼容退化格式：模型省略 [function_calls] 外壳，直接输出 [call:name]{...}
+	// 该格式无法用标记扫描识别，这里先把调用段补上外壳再按常规路径解析。
+	if !FunctionCallsStartPattern.MatchString(text) {
+		if loc := FindBareCallStart(text, 0); loc != nil {
+			if !final {
+				// 没有结束标记，需等流结束（Flush）后再解析，先缓存整段
+				return text[:loc[0]], text[loc[0]:], nil
+			}
+			wrapped := text[:loc[0]] + functionCallsMarker + text[loc[0]:] + functionCallsEndMarker
+			visible, _, calls := SplitStreamText(wrapped, true)
+			return visible, "", calls
+		}
+	}
 	var toolCalls []map[string]any
 	cursor := 0
 
@@ -907,56 +944,7 @@ func extractFunctionCallsFromText(text string, startIndex int) []map[string]any 
 	if m == nil {
 		return nil
 	}
-	body := m[1]
-
-	var calls []map[string]any
-	cursor := 0
-	for cursor < len(body) {
-		callStart := CallItemStartPattern.FindAllStringSubmatchIndex(body[cursor:], 1)
-		if callStart == nil {
-			break
-		}
-		nameStart := cursor + callStart[0][2]
-		nameEnd := cursor + callStart[0][3]
-		name := strings.TrimSpace(body[nameStart:nameEnd])
-		argsStartPos := cursor + callStart[0][1]
-
-		argsStr, argsEnd := ExtractCallArgsBalanced(body[argsStartPos:])
-		if argsStr == "" {
-			closeTag := strings.Index(body[argsStartPos:], "[/call]")
-			if closeTag == -1 {
-				break
-			}
-			cursor = argsStartPos + closeTag + len("[/call]")
-			continue
-		}
-
-		if name == "" {
-			cursor = argsStartPos + argsEnd
-			continue
-		}
-
-		argsDict := TryParseJSON(argsStr)
-		if argsDict == nil {
-			argsDict = map[string]any{}
-		}
-		argsMap, ok := argsDict.(map[string]any)
-		if !ok {
-			argsMap = map[string]any{"value": argsDict}
-		}
-
-		tc := BuildToolCall(name, argsMap, startIndex+len(calls))
-		calls = append(calls, tc)
-
-		endPos := argsStartPos + argsEnd
-		closeTagIdx := strings.Index(body[endPos:], "[/call]")
-		if closeTagIdx != -1 {
-			cursor = endPos + closeTagIdx + len("[/call]")
-		} else {
-			cursor = endPos
-		}
-	}
-	return calls
+	return parseCallItems(m[1], startIndex)
 }
 
 // SalvageIncompleteBlock 尝试从不完整的剩余文本中挽救工具调用。
