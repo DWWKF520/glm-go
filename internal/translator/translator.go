@@ -1354,6 +1354,19 @@ func (a *GLMEventAccumulator) Finalize(status string, lastError map[string]any) 
 		if reasoningToolCalls := a.extractReasoningToolCalls(""); len(reasoningToolCalls) > 0 {
 			jsonToolCalls = reasoningToolCalls
 			a.Logger.Info("finalize: 从推理内容中提取到工具调用", "count", len(reasoningToolCalls))
+		} else if fullTextToolCalls := a.extractFullTextToolCalls(); len(fullTextToolCalls) > 0 {
+			// 第二重兜底：流式增量解析依赖分片顺序，上游乱序/异常分片可能让整块调用丢失；
+			// 收尾时用累积的完整正文再解析一次。
+			jsonToolCalls = fullTextToolCalls
+			a.Logger.Info("finalize: 从完整正文中重新提取到工具调用", "count", len(fullTextToolCalls))
+		} else if tools.LooksLikeToolCall(a.cachedFullText) || tools.LooksLikeToolCall(a.cachedFullReasoning) {
+			// 文本明显是工具调用却一条都没解析出来：把原文片段打进日志，便于定位新的退化格式
+			a.Logger.Warn("finalize: 检测到工具调用标记但未解析出任何调用",
+				"text_len", len(a.cachedFullText),
+				"reasoning_len", len(a.cachedFullReasoning),
+				"text_start", shortForLog(a.cachedFullText, 200),
+				"reasoning_start", shortForLog(a.cachedFullReasoning, 200),
+			)
 		}
 	}
 	// 合并服务端工具调用和 JSON 工具调用，重新索引
@@ -1505,6 +1518,29 @@ func (a *GLMEventAccumulator) extractReasoningToolCalls(reasoningText string) []
 	}
 	_, toolCalls := tools.ParseToolCallsFromText(strings.TrimSpace(source))
 	return SanitizeToolCalls(toolCalls, a.FallbackToolURL, a.ToolsList)
+}
+
+// extractFullTextToolCalls 用累积的完整正文再做一次全量工具调用解析。
+// 流式解析器按增量分片工作，上游事件乱序或分片异常时整块调用可能丢失；
+// 收尾阶段在"一条调用都没解析出来"时用它兜底。
+func (a *GLMEventAccumulator) extractFullTextToolCalls() []map[string]any {
+	text := strings.TrimSpace(a.cachedFullText)
+	if text == "" {
+		return nil
+	}
+	_, toolCalls := tools.ParseToolCallsFromText(text)
+	if len(toolCalls) == 0 {
+		return nil
+	}
+	return SanitizeToolCalls(toolCalls, a.FallbackToolURL, a.ToolsList)
+}
+
+// shortForLog 截断文本用于日志输出，避免打印超长正文。
+func shortForLog(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen] + "..."
 }
 
 // isIncreasePushPayload 判断事件是否为增量推送模式（meta_data.if_increase_push=true）。

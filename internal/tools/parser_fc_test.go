@@ -305,6 +305,37 @@ func TestFindBareCallStart_Guard(t *testing.T) {
 	}
 }
 
+// TestParseToolCallsFromText_EscapedQuotesTruncatedJSON 验证参数值内含转义引号、
+// 且 JSON 在 </arg_value> 前被截断（缺少闭合 }）时，命令字符串仍完整保留。
+func TestParseToolCallsFromText_EscapedQuotesTruncatedJSON(t *testing.T) {
+	cmd := `export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"; cd /home/lqs/Shotwise/server-go; ` +
+		`go vet ./cmd/shotwised ./internal/infra/logging ./internal/config && go test ./cmd/... -count=1 2>&1 | tail -5; echo EXIT=?`
+	// 文本层里引号按 JSON 规则转义
+	jsonCmd := strings.ReplaceAll(cmd, `"`, `\"`)
+	input := "[function_calls] [call:Bash]{\"command\":\"" + jsonCmd + "\"</arg_value>" +
+		"<arg_key>description</arg_key><arg_value>Vet and run cmd tests including smoke test</arg_value>" +
+		"<arg_key>timeout</arg_key><arg_value>300000</arg_value>"
+
+	_, calls := ParseToolCallsFromText(input)
+	if len(calls) != 1 {
+		t.Fatalf("got %d calls, want 1", len(calls))
+	}
+	fn, _ := calls[0]["function"].(map[string]any)
+	var args map[string]any
+	if err := sonic.UnmarshalString(fn["arguments"].(string), &args); err != nil {
+		t.Fatalf("arguments is not valid JSON: %v", fn["arguments"])
+	}
+	if args["command"] != cmd {
+		t.Errorf("command = %q, want %q", args["command"], cmd)
+	}
+	if args["description"] != "Vet and run cmd tests including smoke test" {
+		t.Errorf("description = %q", args["description"])
+	}
+	if args["timeout"] != "300000" {
+		t.Errorf("timeout = %v, want \"300000\"（类型矫正前为字符串）", args["timeout"])
+	}
+}
+
 // TestExtractEmbeddedArgsFromName 验证 name 字段内嵌参数的分离逻辑。
 func TestExtractEmbeddedArgsFromName(t *testing.T) {
 	tests := []struct {

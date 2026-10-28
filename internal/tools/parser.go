@@ -668,12 +668,7 @@ func ParseToolCallsFromText(text string) (string, []map[string]any) {
 		}
 
 		// 仅当文本看起来像是要发出工具调用时才发出警告
-		lowered := strings.ToLower(text)
-		looksTooly := strings.Contains(lowered, "tool_calls") ||
-			strings.Contains(lowered, "tool_code") ||
-			strings.Contains(lowered, "tool_result") ||
-			strings.Contains(lowered, "```tool") ||
-			BareToolCallsOpenPattern.MatchString(text)
+		looksTooly := LooksLikeToolCall(text)
 		if looksTooly {
 			toolParserLogger.Warn("parse_tool_calls_from_text: tool-like marker found but no tool calls parsed",
 				"text_len", len(text), "text_start", truncateForLog(text, 80))
@@ -682,6 +677,25 @@ func ParseToolCallsFromText(text string) (string, []map[string]any) {
 		}
 	}
 	return RemoveSpans(text, spans, true), toolCalls
+}
+
+// LooksLikeToolCall 判断文本中是否出现工具调用相关标记。
+// 用于收尾阶段判断"文本明显想发起调用却一条都没解析出来"，以便打出可定位的告警。
+// 覆盖 [function_calls]、[call:]、<arg_key>/<arg_value>、```tool_code 以及 tool_calls JSON。
+func LooksLikeToolCall(text string) bool {
+	if text == "" {
+		return false
+	}
+	lowered := strings.ToLower(text)
+	for _, marker := range []string{
+		"[function_calls]", "[/function_calls]", "[call:", "<arg_key>", "<arg_value>",
+		"```tool_code", "```tool_result", `"tool_calls"`,
+	} {
+		if strings.Contains(lowered, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // truncateForLog 将文本截断到指定最大长度，用于日志输出避免过长。
