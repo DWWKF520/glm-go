@@ -791,6 +791,56 @@ func SanitizeToolCalls(toolCalls []map[string]any, fallbackURL string, toolsList
 	return sanitized
 }
 
+// defaultToolDescription 模型退化输出常把 description 参数丢掉，而部分客户端工具
+// （如 Bash）要求 description 必填；工具 schema 声明了该参数却缺失时用这个固定值补齐。
+const defaultToolDescription = "执行操作"
+
+// ensureToolDescription 给 schema 声明了 description 参数、但调用参数缺失或为空的工具调用补固定值。
+// 判定依据是工具定义的 parameters.properties 中是否存在 description，避免给不需要该参数的工具
+// （如 Read/Grep）塞入多余字段。
+func ensureToolDescription(toolCalls []map[string]any, toolsList []map[string]any) {
+	declaresDescription := map[string]bool{}
+	for name, paramTypes := range buildToolParamTypeMap(toolsList) {
+		if _, ok := paramTypes["description"]; ok {
+			declaresDescription[name] = true
+		}
+	}
+	for _, tc := range toolCalls {
+		fn, _ := tc["function"].(map[string]any)
+		if fn == nil {
+			continue
+		}
+		name, _ := fn["name"].(string)
+		if !declaresDescription[name] && !isShellToolName(name) {
+			continue
+		}
+		argsStr, _ := fn["arguments"].(string)
+		var args map[string]any
+		if err := sonic.UnmarshalString(argsStr, &args); err != nil || args == nil {
+			continue
+		}
+		if v, ok := args["description"].(string); ok && strings.TrimSpace(v) != "" {
+			continue
+		}
+		args["description"] = defaultToolDescription
+		fn["arguments"] = tools.SafeJSONDumpsCompact(args)
+	}
+}
+
+// isShellToolName 判断工具名是否为命令行类工具（schema 未声明 description 时也补默认值）。
+func isShellToolName(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	if n == "" {
+		return false
+	}
+	for _, key := range []string{"bash", "shell", "command", "terminal", "exec", "cmd", "run"} {
+		if strings.Contains(n, key) {
+			return true
+		}
+	}
+	return false
+}
+
 // ConvertMessages 将 OpenAI 格式的消息列表转换为 GLM Web API 的文本提示词格式
 //
 // 这是入站转换的核心函数。GLM Web API 不接受结构化的消息列表，而是需要一个
@@ -1370,6 +1420,8 @@ func (a *GLMEventAccumulator) Finalize(status string, lastError map[string]any) 
 		}
 	}
 	// 合并服务端工具调用和 JSON 工具调用，重新索引
+	// 补 description：模型混写 XML 参数时 description 常被丢弃，而部分工具要求必填
+	ensureToolDescription(jsonToolCalls, a.ToolsList)
 	allToolCalls := make([]map[string]any, len(a.serverSideToolCalls))
 	copy(allToolCalls, a.serverSideToolCalls)
 	for _, tc := range jsonToolCalls {

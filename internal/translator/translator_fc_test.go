@@ -74,8 +74,8 @@ func TestFinalize_DegradedArgFormat(t *testing.T) {
 	if !strings.HasPrefix(args["command"].(string), "sed -n '95,125p'") {
 		t.Errorf("command = %q", args["command"])
 	}
-	if args["description"] != "Read env example, go.mod" {
-		t.Errorf("description = %q", args["description"])
+	if args["description"] != defaultToolDescription {
+		t.Errorf("description = %q, want 默认值 %q", args["description"], defaultToolDescription)
 	}
 }
 

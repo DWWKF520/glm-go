@@ -140,12 +140,13 @@ func parseCallItemsFrom(body string, startIndex int) ([]map[string]any, int) {
 }
 
 // parseCallItemArgs 解析 [call:name] 之后的参数文本，返回参数 map 与参数结束位置（相对 rest）。
-// 兼容三种写法：
-//  1. 标准 JSON：{"file_path":"a.go"}
-//  2. 仅 XML 参数对：<arg_key>file_path</arg_key><arg_value>a.go</arg_value>
-//  3. 混用：JSON 参数被 <arg_key> 截断（缺引号/括号），其后继续写 XML 参数对
 //
-// 既没有 JSON 也没有 XML 参数对时返回 (nil, -1)，由调用方沿用跳过逻辑。
+// 解析策略（针对模型把 JSON 与 XML 参数混写的退化输出）：
+//  1. 先按完整 JSON 对象解析——JSON 字符串内即使出现 XML 标签样文本也不受影响；
+//  2. 没有完整 JSON 时，一旦出现 XML 参数标签就整段截断，只保留其前面的 JSON 片段，
+//     再用 json-repair 补全（模型混写时 XML 部分常把值写坏，取之反而出错）；
+//  3. 截断后的 JSON 仍没给出任何有效参数（如纯 XML 写法）时，才回退到 XML 键值对；
+//  4. description 等必填参数缺失由调用方（translator）按工具 schema 补默认值。
 func parseCallItemArgs(rest string) (map[string]any, int) {
 	// 一个调用项的参数不会越过 [/call]、块结束或下一个 [call:] 标记
 	region := rest[:callItemLimit(rest)]
@@ -153,49 +154,157 @@ func parseCallItemArgs(rest string) (map[string]any, int) {
 		return nil, -1
 	}
 
+	// 1) 完整 JSON 对象
 	objText, span := ExtractFirstJSONObject(region, 0)
 	if objText != "" {
-		// 完整 JSON：以 JSON 参数为准，只在 JSON 之后补充 XML 参数对，
-		// 避免把 JSON 字符串内的 <arg_key> 文本误判为参数
 		args := map[string]any{}
 		if parsed := TryParseJSON(objText); parsed != nil {
 			args = wrapArgsMap(parsed)
 		}
-		xmlArgs, lastEnd := findXMLArgPairs(region, span[1])
-		end := span[1]
-		if lastEnd > end {
-			end = lastEnd
+		if !argsAllEmpty(args) {
+			return args, span[1]
 		}
-		for k, v := range xmlArgs {
-			if _, dup := args[k]; !dup {
-				args[k] = v
-			}
-		}
-		return args, end
 	}
 
-	// 没有完整 JSON：可能是纯 XML 参数对，或 JSON 参数被 XML 标签截断（缺引号/括号）
-	xmlArgs, lastEnd := findXMLArgPairs(region, 0)
-	if len(xmlArgs) == 0 {
+	// 2) 截断到首个 XML 参数标签，修复剩下的 JSON 片段
+	jsonPart := region[:xmlTagCut(region)]
+	if args, consumed := parseJSONArgs(jsonPart); !argsAllEmpty(args) {
+		if end := lastXMLTagEnd(region); end > consumed {
+			consumed = end // 游标越过 XML 参数区，避免同一段参数被反复解析
+		}
+		return args, consumed
+	}
+
+	// 3) JSON 没给出有效参数：回退 XML 键值对（纯 XML 写法）
+	if xmlArgs, lastEnd := findXMLArgPairs(region, 0); len(xmlArgs) > 0 {
+		return xmlArgs, lastEnd
+	}
+
+	// 4) 都没有：沿用“JSON 解析失败仍按空参数发起调用”的旧行为
+	if objText != "" {
+		return map[string]any{}, span[1]
+	}
+	return nil, -1
+}
+
+// singleStringArgPrefixRE 匹配 {"key":" 开头的单参数 JSON 片段（值以字符串字面量开始）。
+var singleStringArgPrefixRE = regexp.MustCompile(`^\{\s*"([A-Za-z0-9_.:-]+)"\s*:\s*"`)
+
+// parseJSONArgs 解析 [call:name] 后面的 JSON 参数片段：
+// 优先解析完整对象；对象不完整（被标签/流中断截断）时：
+//  1. 单参数且值字符串未闭合 → 直接按原文取值（模型常把命令里的引号/正则反斜杠写错，
+//     json-repair 会把 \| 吞成 |、并在多余引号处截断内容）；
+//  2. 其余情况用 json-repair 补全。
+//
+// 返回参数 map（片段中没有 JSON 对象时为 nil）与片段内的结束位置。
+func parseJSONArgs(jsonPart string) (map[string]any, int) {
+	if strings.TrimSpace(jsonPart) == "" {
 		return nil, -1
 	}
-	// XML 参数对的键值完整，优先采用；截断 JSON 里修复出的参数只补缺失的键
-	args := make(map[string]any, len(xmlArgs)+1)
-	for k, v := range xmlArgs {
-		args[k] = v
+	if objText, span := ExtractFirstJSONObject(jsonPart, 0); objText != "" {
+		if parsed := TryParseJSON(objText); parsed != nil {
+			return wrapArgsMap(parsed), span[1]
+		}
+		return map[string]any{}, span[1]
 	}
-	if prefix := jsonObjectPrefix(region[:jsonTagCut(region)]); prefix != "" {
-		if repaired := RepairTruncatedJSON(prefix); repaired != prefix {
-			if parsed := TryParseJSON(repaired); parsed != nil {
-				for k, v := range wrapArgsMap(parsed) {
-					if _, exists := args[k]; !exists {
-						args[k] = v
-					}
-				}
-			}
+	if args, end, ok := salvageUnterminatedStringArg(jsonPart); ok {
+		return args, end
+	}
+	prefix := jsonObjectPrefix(jsonPart)
+	if prefix == "" {
+		return nil, -1
+	}
+	if repaired := RepairTruncatedJSON(prefix); repaired != prefix {
+		if parsed := TryParseJSON(repaired); parsed != nil {
+			return wrapArgsMap(parsed), len(jsonPart)
 		}
 	}
-	return args, lastEnd
+	return nil, -1
+}
+
+// salvageUnterminatedStringArg 处理 {"key":"... 形式的单参数片段：
+// 直接把第一个 ":" 之后的原文当作字符串值，只还原 JSON 合法转义
+// （\" \\ \n \t \r），非法转义（\| \s \d 等正则写法）原样保留。
+//
+// 值中出现 `","`（JSON 的键值分隔）说明片段其实是多参数结构，此时放弃原文取值，
+// 交给 json-repair 处理。
+func salvageUnterminatedStringArg(jsonPart string) (map[string]any, int, bool) {
+	m := singleStringArgPrefixRE.FindStringSubmatchIndex(jsonPart)
+	if m == nil {
+		return nil, -1, false
+	}
+	key := jsonPart[m[2]:m[3]]
+	raw := strings.TrimSpace(jsonPart[m[1]:])
+	if strings.Contains(raw, `","`) {
+		return nil, -1, false
+	}
+	// 片段以未转义的 " 结尾时，那是 JSON 字符串的闭合引号，不属于参数值
+	if strings.HasSuffix(raw, `"`) && !strings.HasSuffix(raw, `\"`) {
+		raw = strings.TrimSpace(strings.TrimSuffix(raw, `"`))
+	}
+	return map[string]any{key: unescapeJSONStringBestEffort(raw)}, len(jsonPart), true
+}
+
+// unescapeJSONStringBestEffort 尽力还原 JSON 字符串转义：
+// 仅处理合法转义（\" \\ \/ \b \f \n \r \t），其他 \X 原样保留，避免吞掉正则/路径里的反斜杠。
+func unescapeJSONStringBestEffort(s string) string {
+	if !strings.Contains(s, `\`) {
+		return strings.TrimSpace(s)
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		switch s[i+1] {
+		case '"':
+			b.WriteByte('"')
+			i++
+		case '\\':
+			b.WriteByte('\\')
+			i++
+		case '/':
+			b.WriteByte('/')
+			i++
+		case 'b':
+			b.WriteByte('\b')
+			i++
+		case 'f':
+			b.WriteByte('\f')
+			i++
+		case 'n':
+			b.WriteByte('\n')
+			i++
+		case 'r':
+			b.WriteByte('\r')
+			i++
+		case 't':
+			b.WriteByte('\t')
+			i++
+		default:
+			// 非法转义：反斜杠原样保留（如 grep 的 \|、正则的 \s）
+			b.WriteByte('\\')
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// argsAllEmpty 判断参数是否全部为空（nil、空串或纯空白），用于决定是否继续回退。
+func argsAllEmpty(args map[string]any) bool {
+	for _, v := range args {
+		switch x := v.(type) {
+		case nil:
+		case string:
+			if strings.TrimSpace(x) != "" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // callItemLimit 返回一个调用项参数区域的结束位置：遇到 [/call]、[/function_calls]
@@ -216,17 +325,34 @@ func callItemLimit(rest string) int {
 	return limit
 }
 
-// jsonTagCut 返回首个 XML 参数标签（<arg_key 或悬空的 </arg_value>）在 region 中的位置，
-// 用于把 JSON 参数区域与 XML 参数对切分开；不存在时返回 region 长度。
-func jsonTagCut(region string) int {
+// xmlArgTagMarkers XML 参数标签的开头（大小写不敏感匹配）。
+var xmlArgTagMarkers = []string{"<arg_key", "</arg_key", "<arg_value", "</arg_value"}
+
+// xmlTagCut 返回首个 XML 参数标签在 region 中的位置；不存在时返回 region 长度。
+func xmlTagCut(region string) int {
 	lowered := strings.ToLower(region)
 	cut := len(region)
-	for _, marker := range []string{"<arg_key", "</arg_value>"} {
+	for _, marker := range xmlArgTagMarkers {
 		if idx := strings.Index(lowered, marker); idx >= 0 && idx < cut {
 			cut = idx
 		}
 	}
 	return cut
+}
+
+// lastXMLTagEnd 返回最后一个 XML 参数标签的结束位置；不存在时返回 -1。
+func lastXMLTagEnd(region string) int {
+	lowered := strings.ToLower(region)
+	end := -1
+	for _, marker := range xmlArgTagMarkers {
+		closer := marker + ">"
+		if idx := strings.LastIndex(lowered, closer); idx >= 0 {
+			if pos := idx + len(closer); pos > end {
+				end = pos
+			}
+		}
+	}
+	return end
 }
 
 // jsonObjectPrefix 返回 s 中从第一个 '{' 到结尾的部分（用于修复被截断的 JSON 对象）；

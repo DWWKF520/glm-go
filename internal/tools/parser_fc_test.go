@@ -136,10 +136,10 @@ func TestParseToolCallsFromText_ArgKeyValue(t *testing.T) {
 				"<arg_key>timeout</arg_key><arg_value>300000</arg_value> 看一下这种能不能修复，就是将提取<arg_key></arg_key>",
 			wantName:  "Bash",
 			wantCalls: 1,
+			// 出现 XML 参数标签后整段截断，只保留 JSON 前半段修出的 command；
+			// description 由 translator 按 schema 补默认值（不在此层处理）
 			wantArgs: map[string]any{
-				"command":     "cd /home/wkf/Shotwise/server-go && go.exe build ./... && echo VET_OK",
-				"description": "Build server-go module with go.exe",
-				"timeout":     "300000",
+				"command": "cd /home/wkf/Shotwise/server-go && go.exe build ./... && echo VET_OK",
 			},
 		},
 		{
@@ -150,11 +150,22 @@ func TestParseToolCallsFromText_ArgKeyValue(t *testing.T) {
 			wantArgs:  map[string]any{"file_path": "/tmp/a.txt"},
 		},
 		{
+			name: "单参数值未闭合、内层引号未转义（正则 \\| 不被吞掉）",
+			input: "[function_calls] [call:Bash]{\"command\":\"grep -rn \"product_already_exists\\|AddProduct\\|CreateProduct\" " +
+				"/home/lqs/Shotwise/server-go/internal --include=\"*.go\" | grep -v _test | head -15" +
+				"</arg_value><arg_key>description</arg_key><arg_value>Find product creation logic in Go</arg_value>",
+			wantName:  "Bash",
+			wantCalls: 1,
+			wantArgs: map[string]any{
+				"command": `grep -rn "product_already_exists\|AddProduct\|CreateProduct" /home/lqs/Shotwise/server-go/internal --include="*.go" | grep -v _test | head -15`,
+			},
+		},
+		{
 			name:      "完整 JSON 后追加 XML 参数对",
 			input:     "[function_calls][call:Grep]{\"pattern\":\"foo\"}<arg_key>path</arg_key><arg_value>/src</arg_value>[/call][/function_calls]",
 			wantName:  "Grep",
 			wantCalls: 1,
-			wantArgs:  map[string]any{"pattern": "foo", "path": "/src"},
+			wantArgs:  map[string]any{"pattern": "foo"},
 		},
 		{
 			name:      "JSON 字符串内的 XML 标签不被当作参数",
@@ -212,8 +223,8 @@ func TestSplitStreamText_ArgKeyValueSalvage(t *testing.T) {
 	if err := sonic.UnmarshalString(fn["arguments"].(string), &args); err != nil {
 		t.Fatalf("arguments is not valid JSON: %v", fn["arguments"])
 	}
-	if args["command"] != "go build" || args["timeout"] != "30" {
-		t.Errorf("args = %#v, want command=go build timeout=30", args)
+	if args["command"] != "go build" {
+		t.Errorf("args = %#v, want command=go build", args)
 	}
 	if visible != "text " {
 		t.Errorf("visible = %q, want %q", visible, "text ")
@@ -274,8 +285,8 @@ func TestSplitStreamText_BareCallSalvage(t *testing.T) {
 	if err := sonic.UnmarshalString(fn["arguments"].(string), &args); err != nil {
 		t.Fatalf("arguments is not valid JSON: %v", fn["arguments"])
 	}
-	if args["command"] != "go build" || args["timeout"] != "30" {
-		t.Errorf("args = %#v, want command=go build timeout=30", args)
+	if args["command"] != "go build" {
+		t.Errorf("args = %#v, want command=go build", args)
 	}
 	if visible != "text\n" {
 		t.Errorf("visible = %q, want %q", visible, "text\n")
@@ -328,12 +339,7 @@ func TestParseToolCallsFromText_EscapedQuotesTruncatedJSON(t *testing.T) {
 	if args["command"] != cmd {
 		t.Errorf("command = %q, want %q", args["command"], cmd)
 	}
-	if args["description"] != "Vet and run cmd tests including smoke test" {
-		t.Errorf("description = %q", args["description"])
-	}
-	if args["timeout"] != "300000" {
-		t.Errorf("timeout = %v, want \"300000\"（类型矫正前为字符串）", args["timeout"])
-	}
+	// 截断后 XML 段的 description/timeout 丢弃，由 translator 补默认 description
 }
 
 // TestExtractEmbeddedArgsFromName 验证 name 字段内嵌参数的分离逻辑。
