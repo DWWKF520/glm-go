@@ -13,6 +13,8 @@ const (
 	DefaultAssistantID      = "6a28c9a9a499f6cbf77bfef3"
 	DefaultImageAssistantID = "65a232c082ff90a2ad2f15e2"
 	DefaultImageModelName   = "glm-image-1"
+	DefaultChatMode         = ""
+	DefaultChatModelName    = "glm-5.3-flash"
 	DefaultGLMBaseURL       = "https://chatglm.cn/chatglm"
 	GuestRefreshTokenMarker = "__glm_guest__"
 )
@@ -72,6 +74,8 @@ type AppConfig struct {
 	GLMRefreshToken                  string
 	GLMRefreshTokens                 []string
 	GLMAssistantID                   string
+	GLMChatMode                      string
+	GLMChatModelName                 string
 	GLMImageAssistantID              string
 	GLMImageModelName                string
 	GLMUserAgent                     string
@@ -443,6 +447,8 @@ func LoadConfig(envFile string) (*AppConfig, error) {
 		GLMRefreshToken:                  singleRefreshToken,
 		GLMRefreshTokens:                 refreshTokens,
 		GLMAssistantID:                   strings.TrimSpace(getOrDefault(values, "GLM_ASSISTANT_ID", DefaultAssistantID)),
+		GLMChatMode:                      strings.TrimSpace(getOrDefault(values, "GLM_CHAT_MODE", DefaultChatMode)),
+		GLMChatModelName:                 strings.TrimSpace(getOrDefault(values, "GLM_CHAT_MODEL_NAME", DefaultChatModelName)),
 		GLMImageAssistantID:              strings.TrimSpace(getOrDefault(values, "GLM_IMAGE_ASSISTANT_ID", DefaultImageAssistantID)),
 		GLMImageModelName:                imageModelName,
 		GLMUserAgent:                     strings.TrimSpace(getOrDefault(values, "GLM_USER_AGENT", defaultUA)),

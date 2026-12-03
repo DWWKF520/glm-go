@@ -300,11 +300,11 @@ func (c *Client) openChatStream(ctx context.Context, openaiPayload map[string]an
 		"messages":        convertedMessages,
 		"meta_data": map[string]any{
 			"channel":             "",
-			"chat_mode":           "thinking", // 启用思考模式"deep_"
+			"chat_mode":           c.config.GLMChatMode, // 启用思考模式填 "deep_"
 			"draft_id":            "",
 			"if_plus_model":       true,
 			"input_question_type": "xxxx",
-			"selected_model":      "glm-5.3", //glm-5.3-flash
+			"selected_model":      c.config.GLMChatModelName,
 			"is_networking":       false,
 			"is_test":             false,
 			"platform":            "pc",
