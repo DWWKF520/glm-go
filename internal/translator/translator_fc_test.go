@@ -95,6 +95,35 @@ func TestExtractFullTextToolCalls(t *testing.T) {
 	}
 }
 
+// TestAdaptServerSideReadTool 验证服务端 read 工具 {"urls": [...]} 参数
+// 能按目标类型适配为客户端 Read(file_path) / Bash(command)。
+func TestAdaptServerSideReadTool(t *testing.T) {
+	available := map[string]bool{"Read": true, "Bash": true}
+
+	// 本地文件路径 → Read.file_path
+	got := adaptServerSideReadTool(map[string]any{"urls": []any{"file:///home/lqs/app.tsx"}}, available)
+	readArgs, _ := got["Read"].(map[string]any)
+	if readArgs == nil || readArgs["file_path"] != "/home/lqs/app.tsx" {
+		t.Fatalf("本地路径适配失败: %#v", got)
+	}
+
+	// 远程 URL → Bash + curl
+	got = adaptServerSideReadTool(map[string]any{"urls": []any{"https://example.com/a"}}, available)
+	bashArgs, _ := got["Bash"].(map[string]any)
+	cmd, _ := bashArgs["command"].(string)
+	if !strings.Contains(cmd, "curl") || !strings.Contains(cmd, "https://example.com/a") {
+		t.Fatalf("远程 URL 适配失败: %#v", got)
+	}
+
+	// 占位值/空列表 → 不适配（返回 nil，保持原行为）
+	if got := adaptServerSideReadTool(map[string]any{"urls": []any{"unused"}}, available); got != nil {
+		t.Fatalf("占位值应被丢弃: %#v", got)
+	}
+	if got := adaptServerSideReadTool(map[string]any{"urls": []any{}}, available); got != nil {
+		t.Fatalf("空列表不应适配: %#v", got)
+	}
+}
+
 // findToolCall 从 SSE chunks 中找到第一条 tool_calls 的调用体。
 func findToolCall(t *testing.T, chunks []string) map[string]any {
 	t.Helper()
