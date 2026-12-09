@@ -674,31 +674,63 @@ func readToolUsageConstraint(tools []map[string]any, ep ExamplePaths) string {
 			continue
 		}
 		params, _ := fn["parameters"].(map[string]any)
-		props, _ := params["properties"].(map[string]any)
-		if len(props) == 0 {
+		descs := paramDescriptions(params)
+		if len(descs) == 0 {
 			return ""
 		}
-		required := map[string]bool{}
-		for _, r := range requiredList(params) {
-			required[r] = true
-		}
-		names := make([]string, 0, len(props))
-		for n := range props {
-			names = append(names, n)
-		}
-		sort.Strings(names)
 		lines := []string{
 			"# READ TOOL USAGE",
 			"调用 read 工具时只允许使用下列参数，禁止使用 file、content、path、url 等其它字段名：",
 		}
-		for _, n := range names {
-			schema, _ := props[n].(map[string]any)
-			lines = append(lines, "- "+describeToolParam(n, schema, required[n]))
+		for _, d := range descs {
+			lines = append(lines, "- "+d)
 		}
 		if sampleArgs := SampleArgumentsFromSchema(name, params, ep); len(sampleArgs) > 0 {
 			lines = append(lines, "示例：\n"+SerializeToolCallBlock(name, sampleArgs))
 		}
 		return strings.Join(lines, "\n")
+	}
+	return ""
+}
+
+// paramDescriptions 按参数名字母序生成每个参数的单行说明（含类型与必填性）。
+func paramDescriptions(params map[string]any) []string {
+	props, _ := params["properties"].(map[string]any)
+	if len(props) == 0 {
+		return nil
+	}
+	required := map[string]bool{}
+	for _, r := range requiredList(params) {
+		required[r] = true
+	}
+	names := make([]string, 0, len(props))
+	for n := range props {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		schema, _ := props[n].(map[string]any)
+		out = append(out, describeToolParam(n, schema, required[n]))
+	}
+	return out
+}
+
+// ToolParamUsage 生成指定工具的一行参数用法说明（用分号分隔各参数），
+// 供服务端工具调用失败时告知模型正确参数（如 read 无法读取 URL 时）。
+// 工具不存在或无参数 schema 时返回空字符串。
+func ToolParamUsage(toolName string, toolsList []map[string]any) string {
+	for _, tool := range toolsList {
+		fn, _ := tool["function"].(map[string]any)
+		if fn == nil {
+			continue
+		}
+		name, _ := fn["name"].(string)
+		if !strings.EqualFold(strings.TrimSpace(name), strings.TrimSpace(toolName)) {
+			continue
+		}
+		params, _ := fn["parameters"].(map[string]any)
+		return strings.Join(paramDescriptions(params), "；")
 	}
 	return ""
 }

@@ -669,30 +669,21 @@ func availableToolNamesFromList(toolsList []map[string]any) map[string]bool {
 	return names
 }
 
-// adaptServerSideReadTool 适配 GLM 服务端原生 read 工具的参数。
-// GLM 内部 open_url 工具映射为 read 后，参数仍是 {"urls": [...]} 形式，
-// 而客户端工具只接受各自的参数格式（如 Read 的 file_path、Bash 的 command），
-// 原样透传必然参数错误。这里把 urls 逐个分流：
-//   - file:// 或本地路径 → 转成客户端本地路径（file:///a/b → /a/b、a/b → a/b）
-//   - http(s) URL      → 保留原样
-//   - 无效值（空串/占位符）→ 丢弃
+// splitReadRefs 把 GLM 服务端原生 read 工具的 {"urls": [...]} 入参拆成两类：
+//   - localPaths：file:// 引用或无 scheme 的本地路径（file:///a/b → /a/b、a/b → a/b）
+//   - remoteURLs：http(s) 远程地址（read 工具本身无法读取和解析，由调用方直接产出失败结果）
 //
-// 分流后生成一个参数 map，供后续按客户端工具 schema 再矫正。
-func adaptServerSideReadTool(args map[string]any, availableToolNames map[string]bool) map[string]any {
+// 空串与模型臆造的占位值（如 "unused"）会被丢弃。
+func splitReadRefs(args map[string]any) (localPaths, remoteURLs []string) {
 	if args == nil {
-		return nil
+		return nil, nil
 	}
-	raw, _ := args["urls"]
-	urls := toStringList(raw)
+	urls := toStringList(args["urls"])
 	if len(urls) == 0 {
-		if u, ok := args["url"].(string); ok && strings.TrimSpace(u) != "" {
+		if u, ok := args["url"].(string); ok {
 			urls = []string{u}
-		} else {
-			return nil
 		}
 	}
-	var localPaths []string
-	var remoteURLs []string
 	for _, u := range urls {
 		u = strings.TrimSpace(u)
 		if u == "" || isPlaceholderRef(u) {
@@ -702,32 +693,11 @@ func adaptServerSideReadTool(args map[string]any, availableToolNames map[string]
 			remoteURLs = append(remoteURLs, u)
 			continue
 		}
-		// file:// 引用与无 scheme 的路径（绝对/相对）统一按本地路径处理
 		if p := localPathFromFileRef(u); p != "" {
 			localPaths = append(localPaths, p)
 		}
 	}
-	out := map[string]any{}
-	// 本地路径优先：客户端侧通常有 Read 之类的文件读取工具
-	if len(localPaths) > 0 && availableToolNames["Read"] {
-		out["Read"] = map[string]any{"file_path": localPaths[0]}
-	}
-	// 远程 URL：客户端没有原生的 read 工具时，转成 Bash + curl 命令
-	if len(remoteURLs) > 0 {
-		if availableToolNames["Bash"] {
-			curlParts := make([]string, 0, len(remoteURLs))
-			for _, u := range remoteURLs {
-				curlParts = append(curlParts, fmt.Sprintf("curl -sL --max-time 60 '%s'", strings.ReplaceAll(u, "'", "'\\''")))
-			}
-			out["Bash"] = map[string]any{"command": strings.Join(curlParts, " && ")}
-		} else {
-			out["urls"] = remoteURLs
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
+	return localPaths, remoteURLs
 }
 
 // isRemoteURL 判断是否为 http(s) 远程地址
@@ -1263,6 +1233,7 @@ type GLMEventAccumulator struct {
 	// 服务端工具调用
 	serverSideToolCalls   []map[string]any // GLM 服务端原生工具调用列表
 	serverSideToolCallIDs map[string]bool  // 已记录的服务端工具调用 ID（去重用）
+	serverSideNotes       []string         // 服务端工具无法执行时直接返回给客户端的说明文本
 }
 
 // NewGLMEventAccumulator 创建 GLM 事件累加器
@@ -1404,24 +1375,40 @@ func (a *GLMEventAccumulator) ConsumeEvent(payload map[string]any) ([]string, st
 							arguments = embeddedArgs
 							a.Logger.Debug("使用 name 中嵌入的参数作为 arguments", "toolName", toolName)
 						}
-						// 服务端原生 read 工具的 {"urls": [...]} 参数适配：
-						// file:// / 本地路径分流为客户端 Read 工具的 file_path，
-						// 远程 URL 转为 Bash + curl；适配后工具名按需替换
+						// 服务端原生 read 工具的参数适配：
+						// file:// / 本地路径 → 客户端 Read 工具的 file_path；
+						// 远程 URL → read 无法读取解析，直接产出失败结果文本，不构造工具调用
 						var adaptedReadArgs map[string]any
 						var adaptedReadName string
+						var unsupportedReadURLs []string
 						if toolName == "read" {
 							available := availableToolNamesFromList(a.ToolsList)
 							if m := readToolArgsToMap(arguments); m != nil {
-								if adapted := adaptServerSideReadTool(m, available); adapted != nil {
-									adaptedReadArgs = adapted
-									// 本地路径优先走客户端 Read 工具；其次 Bash+curl；均不可用时保留 read
-									if _, hasRead := adapted["Read"]; hasRead && available["Read"] {
-										adaptedReadName = "Read"
-									} else if _, hasBash := adapted["Bash"]; hasBash && available["Bash"] {
-										adaptedReadName = "Bash"
-									}
+								localPaths, remoteURLs := splitReadRefs(m)
+								switch {
+								case len(localPaths) > 0 && available["Read"]:
+									adaptedReadName = "Read"
+									adaptedReadArgs = map[string]any{"file_path": localPaths[0]}
+								case len(localPaths) == 0 && len(remoteURLs) > 0:
+									unsupportedReadURLs = remoteURLs
 								}
 							}
+						}
+						if len(unsupportedReadURLs) > 0 {
+							// 不下发工具调用，直接把“read 无法读取和解析 URL”的结果作为正文返回，
+							// 避免客户端收到不存在的 read 参数而反复报错重试；
+							// 同时附上 read 工具的真实参数用法，引导模型改用本地文件路径
+							note := fmt.Sprintf("read 工具无法读取和解析 URL：%s。",
+								strings.Join(unsupportedReadURLs, "、"))
+							if usage := tools.ToolParamUsage("read", a.ToolsList); usage != "" {
+								note += "read 工具的正确参数：" + usage + "。"
+							}
+							note += "请改用本地文件路径重新调用 read。"
+							a.serverSideNotes = append(a.serverSideNotes, note)
+							a.Logger.Warn("服务端 read 工具参数为 URL，已直接返回无法读取的结果",
+								"urls", unsupportedReadURLs)
+							a.toolParser.SetToolCallCompleted()
+							continue
 						}
 						if adaptedReadName != "" {
 							toolName = adaptedReadName
@@ -1432,11 +1419,7 @@ func (a *GLMEventAccumulator) ConsumeEvent(payload map[string]any) ([]string, st
 						toolParamTypes := buildToolParamTypeMap(a.ToolsList)
 						if adaptedReadArgs != nil {
 							// read 工具参数已适配：直接使用适配结果
-							if adaptedReadName != "" {
-								argsStr = tools.SafeJSONDumpsCompact(adaptedReadArgs[adaptedReadName])
-							} else {
-								argsStr = tools.SafeJSONDumpsCompact(adaptedReadArgs)
-							}
+							argsStr = tools.SafeJSONDumpsCompact(adaptedReadArgs)
 							a.Logger.Info("read 工具参数已适配",
 								"target", adaptedReadName,
 								"original", tools.SafeJSONDumpsCompact(arguments))
@@ -1632,6 +1615,24 @@ func (a *GLMEventAccumulator) Finalize(status string, lastError map[string]any) 
 				},
 			}))
 		}
+	}
+
+	// 服务端工具无法执行（如 read 遇到 URL）时，把说明文本作为正文直接返回给客户端
+	for _, note := range a.serverSideNotes {
+		deltaPayload := map[string]any{"content": note}
+		if !a.emittedRole {
+			deltaPayload = map[string]any{"role": "assistant", "content": note}
+			a.emittedRole = true
+		}
+		chunks = append(chunks, a.chunkJSON(map[string]any{
+			"choices": []map[string]any{
+				{
+					"index":         0,
+					"delta":         deltaPayload,
+					"finish_reason": nil,
+				},
+			},
+		}))
 	}
 
 	// 补发 toolParser 在流末尾缓存、尚未下发的正文。

@@ -95,32 +95,60 @@ func TestExtractFullTextToolCalls(t *testing.T) {
 	}
 }
 
-// TestAdaptServerSideReadTool 验证服务端 read 工具 {"urls": [...]} 参数
-// 能按目标类型适配为客户端 Read(file_path) / Bash(command)。
-func TestAdaptServerSideReadTool(t *testing.T) {
-	available := map[string]bool{"Read": true, "Bash": true}
-
-	// 本地文件路径 → Read.file_path
-	got := adaptServerSideReadTool(map[string]any{"urls": []any{"file:///home/lqs/app.tsx"}}, available)
-	readArgs, _ := got["Read"].(map[string]any)
-	if readArgs == nil || readArgs["file_path"] != "/home/lqs/app.tsx" {
-		t.Fatalf("本地路径适配失败: %#v", got)
+// TestSplitReadRefs 验证服务端 read 工具 {"urls": [...]} 入参按本地路径/远程 URL 拆分。
+func TestSplitReadRefs(t *testing.T) {
+	locals, remotes := splitReadRefs(map[string]any{"urls": []any{
+		"file:///home/lqs/app.tsx", "src/main.go", "https://example.com/a", "unused", "",
+	}})
+	if len(locals) != 2 || locals[0] != "/home/lqs/app.tsx" || locals[1] != "src/main.go" {
+		t.Fatalf("本地路径拆分错误: %#v", locals)
 	}
-
-	// 远程 URL → Bash + curl
-	got = adaptServerSideReadTool(map[string]any{"urls": []any{"https://example.com/a"}}, available)
-	bashArgs, _ := got["Bash"].(map[string]any)
-	cmd, _ := bashArgs["command"].(string)
-	if !strings.Contains(cmd, "curl") || !strings.Contains(cmd, "https://example.com/a") {
-		t.Fatalf("远程 URL 适配失败: %#v", got)
+	if len(remotes) != 1 || remotes[0] != "https://example.com/a" {
+		t.Fatalf("远程 URL 拆分错误: %#v", remotes)
 	}
+}
 
-	// 占位值/空列表 → 不适配（返回 nil，保持原行为）
-	if got := adaptServerSideReadTool(map[string]any{"urls": []any{"unused"}}, available); got != nil {
-		t.Fatalf("占位值应被丢弃: %#v", got)
+// TestServerSideReadURLReturnsNote 验证服务端 read 拿到 URL 时不构造客户端工具调用，
+// 而是直接返回“read 无法读取和解析 URL”的结果文本。
+func TestServerSideReadURLReturnsNote(t *testing.T) {
+	readTools := []map[string]any{{
+		"type": "function",
+		"function": map[string]any{
+			"name": "Read",
+			"parameters": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"file_path": map[string]any{"type": "string"}},
+				"required":   []any{"file_path"},
+			},
+		},
+	}}
+	acc := NewGLMEventAccumulator("glm-5.4", "", readTools, false, logging.GetLogger("test"))
+	acc.ConsumeEvent(map[string]any{
+		"conversation_id": "conv-1",
+		"status":          "tool_call_complete",
+		"parts": []any{map[string]any{
+			"logic_id": "logic-1",
+			"content": []any{map[string]any{
+				"type": "tool_calls",
+				"tool_calls": map[string]any{
+					"name":      "read",
+					"id":        "call_1",
+					"arguments": `{"urls":["https://example.com/a"]}`,
+				},
+			}},
+		}},
+	})
+
+	joined := strings.Join(acc.Finalize("tool_call_complete", nil), "")
+	if strings.Contains(joined, `"tool_calls"`) {
+		t.Fatalf("不应向客户端下发工具调用: %s", joined)
 	}
-	if got := adaptServerSideReadTool(map[string]any{"urls": []any{}}, available); got != nil {
-		t.Fatalf("空列表不应适配: %#v", got)
+	if !strings.Contains(joined, "无法读取和解析 URL") {
+		t.Fatalf("应返回 read 无法读取 URL 的说明文本: %s", joined)
+	}
+	// 结果文本里要带上 read 工具的正确参数用法
+	if !strings.Contains(joined, "read 工具的正确参数") || !strings.Contains(joined, "file_path") {
+		t.Fatalf("结果文本未包含 read 正确参数说明: %s", joined)
 	}
 }
 
