@@ -657,6 +657,71 @@ func requiredList(schema map[string]any) []string {
 	return out
 }
 
+// readToolUsageConstraint 根据客户端 read 工具的真实 schema 生成显式参数约束段落。
+// 模型经常把 read 的参数写成 file、content、path、url 这类不存在的字段，
+// 导致客户端直接报参数错误并反复重试；这里把 schema 里的参数逐个列出（含类型与必填性），
+// 并给出基于真实工作目录的调用示例，明确“只允许使用这些参数名”。
+// 工具列表中不存在 read（或无参数 schema）时返回空字符串。
+func readToolUsageConstraint(tools []map[string]any, ep ExamplePaths) string {
+	for _, tool := range tools {
+		fn, _ := tool["function"].(map[string]any)
+		if fn == nil {
+			continue
+		}
+		name, _ := fn["name"].(string)
+		name = strings.TrimSpace(name)
+		if !strings.EqualFold(name, "read") {
+			continue
+		}
+		params, _ := fn["parameters"].(map[string]any)
+		props, _ := params["properties"].(map[string]any)
+		if len(props) == 0 {
+			return ""
+		}
+		required := map[string]bool{}
+		for _, r := range requiredList(params) {
+			required[r] = true
+		}
+		names := make([]string, 0, len(props))
+		for n := range props {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		lines := []string{
+			"# READ TOOL USAGE",
+			"调用 read 工具时只允许使用下列参数，禁止使用 file、content、path、url 等其它字段名：",
+		}
+		for _, n := range names {
+			schema, _ := props[n].(map[string]any)
+			lines = append(lines, "- "+describeToolParam(n, schema, required[n]))
+		}
+		if sampleArgs := SampleArgumentsFromSchema(name, params, ep); len(sampleArgs) > 0 {
+			lines = append(lines, "示例：\n"+SerializeToolCallBlock(name, sampleArgs))
+		}
+		return strings.Join(lines, "\n")
+	}
+	return ""
+}
+
+// describeToolParam 生成单行参数说明：名称（类型，必填/可选）：描述
+func describeToolParam(name string, schema map[string]any, required bool) string {
+	typ, _ := schema["type"].(string)
+	desc, _ := schema["description"].(string)
+	desc = strings.TrimSpace(desc)
+	flag := "可选"
+	if required {
+		flag = "必填"
+	}
+	meta := flag
+	if typ != "" {
+		meta = typ + "，" + flag
+	}
+	if desc == "" {
+		return fmt.Sprintf("%s（%s）", name, meta)
+	}
+	return fmt.Sprintf("%s（%s）：%s", name, meta, desc)
+}
+
 // ToolsToPrompt 将 OpenAI 格式的工具列表转换为发送给 GLM API 的提示词文本。
 // 遍历每个工具，提取函数名、描述和参数 schema，生成 Markdown 格式的工具定义，
 // 并根据参数 schema 自动生成该工具的 [function_calls] 调用示例（Example 段），
@@ -696,7 +761,8 @@ func ToolsToPrompt(tools []map[string]any, serverSideToolNames map[string]bool, 
 
 	parts := []string{
 		"# TOOL SCHEMAS",
-		"你当前未联网，无法使用open工具，一定要用command工具读取文件内容和打开外部链接",
+		"你已经被禁止联网访问，无法访问外部链接。",
+		readToolUsageConstraint(tools, ep),
 		strings.Join(toolSchemas, "\n\n"),
 	}
 	var filtered []string
