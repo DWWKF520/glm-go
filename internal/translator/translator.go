@@ -1231,9 +1231,66 @@ type GLMEventAccumulator struct {
 	cachedPartReasonings map[string]string // 每个 part 的渲染推理缓存
 
 	// 服务端工具调用
-	serverSideToolCalls   []map[string]any // GLM 服务端原生工具调用列表
-	serverSideToolCallIDs map[string]bool  // 已记录的服务端工具调用 ID（去重用）
-	serverSideNotes       []string         // 服务端工具无法执行时直接返回给客户端的说明文本
+	serverSideToolCalls   []map[string]any       // GLM 服务端原生工具调用列表
+	serverSideToolCallIDs map[string]bool        // 已记录的服务端工具调用 ID（去重用）
+	serverSideNotes       []string               // 服务端工具无法执行时直接返回给客户端的说明文本
+	internalToolFollowUps []InternalToolFollowUp // 需要闭环重试的内部工具失败记录
+}
+
+// InternalToolFollowUp 记录一次“服务端工具无法执行”的信息。
+// 上层可据此合成 assistant 调用块 + tool 结果消息追加到对话，再次请求上游，
+// 让模型看到失败原因（如 read 无法读取 URL）后自行纠正。
+type InternalToolFollowUp struct {
+	CallID     string // 工具调用 ID（用于 tool 结果消息关联）
+	ToolName   string // 工具名（如 read）
+	Arguments  string // 原始 arguments JSON 文本
+	ResultText string // 返回给模型的工具结果文本
+}
+
+// InternalToolFollowUps 返回本轮响应中需要闭环重试的内部工具失败记录。
+func (a *GLMEventAccumulator) InternalToolFollowUps() []InternalToolFollowUp {
+	return a.internalToolFollowUps
+}
+
+// BuildInternalToolFollowUpMessages 把内部工具失败合成为可追加到 OpenAI messages 的消息：
+// 一条 assistant 消息（还原 [function_calls] 调用块）+ 每个失败对应一条 tool 结果消息。
+// 这些消息经 ConvertMessages 转换后，模型能看到“调用了 read，结果是无法读取 URL”。
+func BuildInternalToolFollowUpMessages(followUps []InternalToolFollowUp) []map[string]any {
+	if len(followUps) == 0 {
+		return nil
+	}
+	calls := make([]string, 0, len(followUps))
+	for _, f := range followUps {
+		calls = append(calls, "[call:"+f.ToolName+"]"+f.Arguments+"[/call]")
+	}
+	messages := []map[string]any{{
+		"role":    "assistant",
+		"content": "[function_calls]\n" + strings.Join(calls, "\n") + "\n[/function_calls]",
+	}}
+	for _, f := range followUps {
+		messages = append(messages, map[string]any{
+			"role":         "tool",
+			"tool_call_id": f.CallID,
+			"name":         f.ToolName,
+			"content":      f.ResultText,
+		})
+	}
+	return messages
+}
+
+// argumentsJSON 把工具调用 arguments 统一转为 JSON 文本（用于还原调用块）
+func argumentsJSON(arguments any) string {
+	switch t := arguments.(type) {
+	case nil:
+		return "{}"
+	case string:
+		if strings.TrimSpace(t) == "" {
+			return "{}"
+		}
+		return t
+	default:
+		return tools.SafeJSONDumpsCompact(t)
+	}
 }
 
 // NewGLMEventAccumulator 创建 GLM 事件累加器
@@ -1395,17 +1452,27 @@ func (a *GLMEventAccumulator) ConsumeEvent(payload map[string]any) ([]string, st
 							}
 						}
 						if len(unsupportedReadURLs) > 0 {
-							// 不下发工具调用，直接把“read 无法读取和解析 URL”的结果作为正文返回，
-							// 避免客户端收到不存在的 read 参数而反复报错重试；
-							// 同时附上 read 工具的真实参数用法，引导模型改用本地文件路径
+							// 不下发工具调用：记录一次“内部工具失败”，由上层合成工具结果后再次请求上游，
+							// 让模型看到失败原因并自行改用本地路径（客户端无感知）
 							note := fmt.Sprintf("read 工具无法读取和解析 URL：%s。",
 								strings.Join(unsupportedReadURLs, "、"))
 							if usage := tools.ToolParamUsage("read", a.ToolsList); usage != "" {
 								note += "read 工具的正确参数：" + usage + "。"
 							}
 							note += "请改用本地文件路径重新调用 read。"
+							// serverSideNotes 仅作为超限/重试失败时的兜底正文
 							a.serverSideNotes = append(a.serverSideNotes, note)
-							a.Logger.Warn("服务端 read 工具参数为 URL，已直接返回无法读取的结果",
+							callID := toolID
+							if callID == "" {
+								callID = fmt.Sprintf("call_internal_%d", len(a.internalToolFollowUps)+1)
+							}
+							a.internalToolFollowUps = append(a.internalToolFollowUps, InternalToolFollowUp{
+								CallID:     callID,
+								ToolName:   toolName,
+								Arguments:  argumentsJSON(arguments),
+								ResultText: note,
+							})
+							a.Logger.Warn("服务端 read 工具参数为 URL，将模拟工具结果后重新请求上游",
 								"urls", unsupportedReadURLs)
 							a.toolParser.SetToolCallCompleted()
 							continue

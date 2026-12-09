@@ -139,6 +139,31 @@ func TestServerSideReadURLReturnsNote(t *testing.T) {
 		}},
 	})
 
+	// 应记录闭环重试信息，用于合成工具结果后再次请求上游
+	followUps := acc.InternalToolFollowUps()
+	if len(followUps) != 1 {
+		t.Fatalf("闭环重试信息条数 = %d, want 1", len(followUps))
+	}
+	f := followUps[0]
+	if f.ToolName != "read" || !strings.Contains(f.Arguments, "https://example.com/a") {
+		t.Errorf("闭环信息不正确: %#v", f)
+	}
+	if !strings.Contains(f.ResultText, "无法读取和解析 URL") {
+		t.Errorf("结果文本不正确: %q", f.ResultText)
+	}
+	// 合成的消息：一条 assistant 调用块 + 一条 tool 结果
+	msgs := BuildInternalToolFollowUpMessages(followUps)
+	if len(msgs) != 2 {
+		t.Fatalf("合成消息条数 = %d, want 2", len(msgs))
+	}
+	callBlock, _ := msgs[0]["content"].(string)
+	if msgs[0]["role"] != "assistant" || !strings.Contains(callBlock, "[call:read]") {
+		t.Errorf("assistant 调用块不正确: %#v", msgs[0])
+	}
+	if msgs[1]["role"] != "tool" || msgs[1]["tool_call_id"] != f.CallID {
+		t.Errorf("tool 结果消息不正确: %#v", msgs[1])
+	}
+
 	joined := strings.Join(acc.Finalize("tool_call_complete", nil), "")
 	if strings.Contains(joined, `"tool_calls"`) {
 		t.Fatalf("不应向客户端下发工具调用: %s", joined)

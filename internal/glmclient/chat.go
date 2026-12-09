@@ -10,6 +10,7 @@ package glmclient
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -22,6 +23,13 @@ import (
 	"glm2api/internal/tools"
 	"glm2api/internal/translator"
 )
+
+// errInternalToolFollowUp 表示本轮响应里存在“服务端工具无法执行”的情况（如 read 收到 URL）。
+// 收到该错误时不向客户端收尾，而是合成工具结果后再次请求上游，让模型自行纠正。
+var errInternalToolFollowUp = errors.New("internal tool follow-up")
+
+// maxInternalToolFollowUps 内部工具失败闭环重试的最大轮数，防止死循环
+const maxInternalToolFollowUps = 2
 
 // StreamChatCompletion 流式聊天补全
 // 将 OpenAI 格式的 chat completion 请求转发到 GLM Web API，以 SSE 流式返回结果
@@ -51,13 +59,16 @@ func (c *Client) StreamChatCompletion(ctx context.Context, payload map[string]an
 	// 获取工具定义列表（用于参数类型矫正）
 	filteredTools := c.resolveTools(payload)
 
-	accumulator := translator.NewGLMEventAccumulator(
-		fmt.Sprintf("%v", payload["model"]),
-		translator.ExtractRecentUserURL(getMessagesList(payload)),
-		filteredTools,
-		c.config.DebugDumpAll,
-		c.logger,
-	)
+	newAccumulator := func(p map[string]any) *translator.GLMEventAccumulator {
+		return translator.NewGLMEventAccumulator(
+			fmt.Sprintf("%v", p["model"]),
+			translator.ExtractRecentUserURL(getMessagesList(p)),
+			filteredTools,
+			c.config.DebugDumpAll,
+			c.logger,
+		)
+	}
+	accumulator := newAccumulator(payload)
 
 	out := make(chan []byte, 32)
 	go func() {
@@ -76,10 +87,43 @@ func (c *Client) StreamChatCompletion(ctx context.Context, payload map[string]an
 		}()
 
 		currentResp := response
-		for attempt := 0; ; attempt++ {
+		followUps := 0
+		for attempt := 0; ; {
 			finished, historyID, scanErr := c.drainStream(currentResp, accumulator, out)
 			if finished {
 				return
+			}
+			// 内部工具失败（如 read 收到 URL）：模拟工具结果后再次请求上游，客户端无感知
+			if errors.Is(scanErr, errInternalToolFollowUp) {
+				pending := accumulator.InternalToolFollowUps()
+				if followUps >= maxInternalToolFollowUps {
+					c.logger.Warn("内部工具失败闭环重试已达上限，改为直接返回说明文本",
+						"round", followUps, "max", maxInternalToolFollowUps, "count", len(pending))
+					for _, chunk := range accumulator.Finalize("stop", nil) {
+						out <- []byte(chunk)
+					}
+					return
+				}
+				followUps++
+				prevConversationID := accumulator.ConversationID
+				nextPayload := appendInternalToolFollowUps(payload, pending)
+				nextResp, _, err := c.openChatStream(ctx, nextPayload, c.getPreferredAccountIndex(lease.ticket))
+				if err != nil {
+					c.logger.Warn("内部工具闭环重试请求失败，改为直接返回说明文本", "error", err)
+					for _, chunk := range accumulator.Finalize("stop", nil) {
+						out <- []byte(chunk)
+					}
+					return
+				}
+				c.logger.Info("read 工具无法读取 URL，已模拟工具结果并重新请求上游",
+					"round", followUps, "count", len(pending), "conversation_id", prevConversationID)
+				if prevConversationID != "" {
+					go c.DeleteConversation(context.Background(), prevConversationID, assistantID)
+				}
+				payload = nextPayload
+				accumulator = newAccumulator(payload)
+				currentResp = nextResp
+				continue
 			}
 			// 流正常结束（未收到 finish 状态），执行收尾
 			if scanErr == nil {
@@ -95,6 +139,7 @@ func (c *Client) StreamChatCompletion(ctx context.Context, payload map[string]an
 			c.logger.Warn("GLM SSE 流中断，尝试续流",
 				"history_id", historyID, "attempt", attempt+1,
 				"max", c.config.GLMStreamContinueMaxRetries, "error", scanErr)
+			attempt++
 			contResp, err := c.continueStream(ctx, historyID, c.getPreferredAccountIndex(lease.ticket))
 			if err != nil {
 				c.logger.Warn("GLM 续流请求失败", "error", err, "history_id", historyID)
@@ -109,6 +154,29 @@ func (c *Client) StreamChatCompletion(ctx context.Context, payload map[string]an
 	}()
 
 	return out, nil
+}
+
+// appendInternalToolFollowUps 把内部工具失败的“调用块 + 工具结果”消息追加到 payload 的 messages，
+// 再次请求上游时模型能看到工具结果并据此纠正（如改用本地文件路径而不是 URL）。
+func appendInternalToolFollowUps(payload map[string]any, followUps []translator.InternalToolFollowUp) map[string]any {
+	followMessages := translator.BuildInternalToolFollowUpMessages(followUps)
+	if len(followMessages) == 0 {
+		return payload
+	}
+	cloned := make(map[string]any, len(payload))
+	for k, v := range payload {
+		cloned[k] = v
+	}
+	messages := getMessagesList(payload)
+	merged := make([]any, 0, len(messages)+len(followMessages))
+	for _, m := range messages {
+		merged = append(merged, m)
+	}
+	for _, m := range followMessages {
+		merged = append(merged, m)
+	}
+	cloned["messages"] = merged
+	return cloned
 }
 
 // drainStream 从响应中读取 SSE 事件流，转换为 OpenAI chunks 并输出到 out
@@ -146,6 +214,11 @@ func (c *Client) drainStream(response *http.Response, accumulator *translator.GL
 		}
 		// 收到终止状态（finish/intervene/tool_call_complete）时，执行收尾并结束
 		if status == "finish" || status == "intervene" || status == "tool_call_complete" {
+			// 存在内部工具失败（如 read 收到 URL）：先不收尾，交由上层闭环重试
+			if len(accumulator.InternalToolFollowUps()) > 0 {
+				cancel()
+				return false, historyID, errInternalToolFollowUp
+			}
 			lastError, _ := event["last_error"].(map[string]any)
 			for _, chunk := range accumulator.Finalize(status, lastError) {
 				out <- []byte(chunk)
