@@ -177,6 +177,47 @@ func TestServerSideReadURLReturnsNote(t *testing.T) {
 	}
 }
 
+// TestConvertMessages_KeepsInternalFollowUpTool 验证闭环重试合成的工具结果不会被
+// 工具调用归属校验丢弃（历史中已有客户端工具调用时也必须保留）。
+func TestConvertMessages_KeepsInternalFollowUpTool(t *testing.T) {
+	messages := []map[string]any{
+		{"role": "user", "content": "读取 https://example.com"},
+		{"role": "assistant", "content": "", "tool_calls": []any{map[string]any{
+			"id":   "call_client_1",
+			"type": "function",
+			"function": map[string]any{
+				"name":      "Read",
+				"arguments": `{"file_path":"/tmp/a.txt"}`,
+			},
+		}}},
+		{"role": "tool", "tool_call_id": "call_client_1", "name": "Read", "content": "ok"},
+	}
+	messages = append(messages, BuildInternalToolFollowUpMessages([]InternalToolFollowUp{{
+		CallID:     "call_internal_1",
+		ToolName:   "read",
+		Arguments:  `{"urls":["https://example.com"]}`,
+		ResultText: "read 工具无法读取和解析 URL：https://example.com。",
+	}})...)
+
+	converted := ConvertMessages(messages, nil, nil)
+	var b strings.Builder
+	for _, m := range converted {
+		parts, _ := m["content"].([]map[string]any)
+		for _, p := range parts {
+			if s, ok := p["text"].(string); ok {
+				b.WriteString(s)
+			}
+		}
+	}
+	joined := b.String()
+	if !strings.Contains(joined, "call_internal_1") {
+		t.Fatalf("合成的工具结果被丢弃:\n%s", joined)
+	}
+	if !strings.Contains(joined, "无法读取和解析 URL") {
+		t.Fatalf("合成的工具结果内容缺失:\n%s", joined)
+	}
+}
+
 // findToolCall 从 SSE chunks 中找到第一条 tool_calls 的调用体。
 func findToolCall(t *testing.T, chunks []string) map[string]any {
 	t.Helper()

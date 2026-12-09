@@ -1089,10 +1089,13 @@ func ConvertMessages(
 			// 工具结果消息：转换为 GLM 的 ```tool_result``` 块格式
 			toolCallID, _ := message["tool_call_id"].(string)
 			toolCallID = strings.TrimSpace(toolCallID)
+			// 代理内部合成的工具结果（闭环重试时追加）：必须保留，
+			// 否则模型看不到失败原因，会一直重复发起同一个工具调用
+			internalFollowUp, _ := message[internalFollowUpMarkerKey].(bool)
 			// 跳过无法核验归属的工具结果。合成 id（call_repaired_ 前缀）不会进入
 			// validToolCallIDs，因此不能仅因"历史中存在其它真实 id"就丢弃它们，
 			// 否则 GLM 只会看到 function_calls 调用块而看不到对应结果（表现为"没有工具结果"）。
-			if toolCallID != "" && !strings.HasPrefix(toolCallID, "call_repaired_") && len(validToolCallIDs) > 0 && !validToolCallIDs[toolCallID] {
+			if !internalFollowUp && toolCallID != "" && !strings.HasPrefix(toolCallID, "call_repaired_") && len(validToolCallIDs) > 0 && !validToolCallIDs[toolCallID] {
 				continue
 			}
 			if toolCallID != "" && repairedToolCallIDs[toolCallID] {
@@ -1247,6 +1250,10 @@ type InternalToolFollowUp struct {
 	ResultText string // 返回给模型的工具结果文本
 }
 
+// internalFollowUpMarkerKey 标记代理内部合成的闭环重试消息（assistant 调用块 + tool 结果）。
+// 转换时跳过工具调用归属校验，避免因与客户端工具调用 ID 不匹配而被丢弃。
+const internalFollowUpMarkerKey = "_internal_follow_up"
+
 // InternalToolFollowUps 返回本轮响应中需要闭环重试的内部工具失败记录。
 func (a *GLMEventAccumulator) InternalToolFollowUps() []InternalToolFollowUp {
 	return a.internalToolFollowUps
@@ -1264,15 +1271,17 @@ func BuildInternalToolFollowUpMessages(followUps []InternalToolFollowUp) []map[s
 		calls = append(calls, "[call:"+f.ToolName+"]"+f.Arguments+"[/call]")
 	}
 	messages := []map[string]any{{
-		"role":    "assistant",
-		"content": "[function_calls]\n" + strings.Join(calls, "\n") + "\n[/function_calls]",
+		"role":                    "assistant",
+		"content":                 "[function_calls]\n" + strings.Join(calls, "\n") + "\n[/function_calls]",
+		internalFollowUpMarkerKey: true,
 	}}
 	for _, f := range followUps {
 		messages = append(messages, map[string]any{
-			"role":         "tool",
-			"tool_call_id": f.CallID,
-			"name":         f.ToolName,
-			"content":      f.ResultText,
+			"role":                    "tool",
+			"tool_call_id":            f.CallID,
+			"name":                    f.ToolName,
+			"content":                 f.ResultText,
+			internalFollowUpMarkerKey: true,
 		})
 	}
 	return messages
@@ -1459,7 +1468,7 @@ func (a *GLMEventAccumulator) ConsumeEvent(payload map[string]any) ([]string, st
 							if usage := tools.ToolParamUsage("read", a.ToolsList); usage != "" {
 								note += "read 工具的正确参数：" + usage + "。"
 							}
-							note += "请改用本地文件路径重新调用 read。"
+							note += "请勿再次用 read 读取该链接；请直接基于已知信息回答，或明确告知用户无法访问该链接。"
 							// serverSideNotes 仅作为超限/重试失败时的兜底正文
 							a.serverSideNotes = append(a.serverSideNotes, note)
 							callID := toolID
