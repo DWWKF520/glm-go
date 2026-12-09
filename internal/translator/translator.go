@@ -20,8 +20,6 @@ package translator
 import (
 	"fmt"
 	"log/slog"
-	"net/url"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -639,148 +637,6 @@ func coerceToolCallArgs(args map[string]any, toolName string, toolParamTypes map
 	}
 	// 归一化文件路径中的反斜杠个数（JSON 文本层 1 个/4 个 → 标准 2 个真实单反斜杠）
 	return tools.NormalizePathBackslashes(args)
-}
-
-// readToolArgsToMap 将 read 工具的 arguments（string JSON 或 map）统一转为 map
-func readToolArgsToMap(arguments any) map[string]any {
-	switch t := arguments.(type) {
-	case map[string]any:
-		return t
-	case string:
-		var m map[string]any
-		if err := sonic.UnmarshalString(t, &m); err == nil {
-			return m
-		}
-	}
-	return nil
-}
-
-// availableToolNamesFromList 从 OpenAI 工具定义列表提取工具名集合
-func availableToolNamesFromList(toolsList []map[string]any) map[string]bool {
-	names := map[string]bool{}
-	for _, t := range toolsList {
-		fn, _ := t["function"].(map[string]any)
-		if fn == nil {
-			continue
-		}
-		if n, ok := fn["name"].(string); ok && strings.TrimSpace(n) != "" {
-			names[strings.TrimSpace(n)] = true
-		}
-	}
-	return names
-}
-
-// adaptServerSideReadTool 适配 GLM 服务端原生 read 工具的参数。
-// GLM 内部 open_url 工具映射为 read 后，参数仍是 {"urls": [...]} 形式，
-// 而客户端工具只接受各自的参数格式（如 Read 的 file_path、Bash 的 command），
-// 原样透传必然参数错误。这里把 urls 逐个分流：
-//   - file:// 或本地路径 → 转成客户端本地路径（file:///a/b → /a/b、a/b → a/b）
-//   - http(s) URL      → 保留原样
-//   - 无效值（空串/占位符）→ 丢弃
-// 分流后生成一个参数 map，供后续按客户端工具 schema 再矫正。
-func adaptServerSideReadTool(args map[string]any, availableToolNames map[string]bool) map[string]any {
-	if args == nil {
-		return nil
-	}
-	raw, _ := args["urls"]
-	urls := toStringList(raw)
-	if len(urls) == 0 {
-		if u, ok := args["url"].(string); ok && strings.TrimSpace(u) != "" {
-			urls = []string{u}
-		} else {
-			return nil
-		}
-	}
-	var localPaths []string
-	var remoteURLs []string
-	for _, u := range urls {
-		u = strings.TrimSpace(u)
-		if u == "" {
-			continue
-		}
-		if isLocalFileRef(u) {
-			if p := localPathFromFileRef(u); p != "" {
-				localPaths = append(localPaths, p)
-			}
-		} else {
-			remoteURLs = append(remoteURLs, u)
-		}
-	}
-	out := map[string]any{}
-	// 本地路径优先：客户端侧通常有 Read 之类的文件读取工具
-	if len(localPaths) > 0 && availableToolNames["Read"] {
-		out["Read"] = map[string]any{"file_path": localPaths[0]}
-	}
-	// 远程 URL：客户端没有原生的 read 工具时，转成 Bash + curl 命令
-	if len(remoteURLs) > 0 {
-		if availableToolNames["Bash"] {
-			curlParts := make([]string, 0, len(remoteURLs))
-			for _, u := range remoteURLs {
-				curlParts = append(curlParts, fmt.Sprintf("curl -sL --max-time 60 '%s'", strings.ReplaceAll(u, "'", "'\\''")))
-			}
-			out["Bash"] = map[string]any{"command": strings.Join(curlParts, " && ")}
-		} else {
-			out["urls"] = remoteURLs
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
-// isLocalFileRef 判断 read 工具入参是本地文件引用（file:// 前缀或无 scheme 的路径）
-func isLocalFileRef(u string) bool {
-	l := strings.ToLower(u)
-	if strings.HasPrefix(l, "file://") || strings.HasPrefix(l, "file:") {
-		return true
-	}
-	if strings.HasPrefix(l, "http://") || strings.HasPrefix(l, "https://") {
-		return false
-	}
-	if parsed, err := url.Parse(u); err == nil {
-		if parsed.Scheme != "" && parsed.Opaque == "" && parsed.Host == "" {
-			// 单字母 scheme（如 c:/foo）按 Windows 盘符路径处理
-			return len(parsed.Scheme) == 1
-		}
-	}
-	// 无 scheme：可能是相对/绝对路径，也可能只是占位符；包含路径分隔符才算路径
-	return strings.ContainsRune(u, '/') || strings.ContainsRune(u, '\\')
-}
-
-// localPathFromFileRef 把 file:// 引用转换为本地路径（file:///a/b → /a/b）
-func localPathFromFileRef(u string) string {
-	if strings.HasPrefix(u, "file://") {
-		p := strings.TrimPrefix(u, "file://")
-		// file:///a/b 与 file://localhost/a/b 两种形式
-		if !strings.HasPrefix(p, "/") && strings.Contains(p, "/") {
-			// host 形式：去掉 host 部分
-			idx := strings.Index(p, "/")
-			p = p[idx:]
-		}
-		return filepath.ToSlash(strings.TrimPrefix(p, "/"))
-	}
-	if strings.HasPrefix(u, "file:") {
-		return filepath.ToSlash(strings.TrimPrefix(u, "file:"))
-	}
-	return filepath.ToSlash(u)
-}
-
-// toStringList 将任意形式的列表参数转为 []string
-func toStringList(v any) []string {
-	switch t := v.(type) {
-	case []string:
-		return t
-	case []any:
-		out := make([]string, 0, len(t))
-		for _, item := range t {
-			if s, ok := item.(string); ok {
-				out = append(out, s)
-			}
-		}
-		return out
-	}
-	return nil
 }
 
 // SanitizeToolCallPayload 清理单个工具调用的参数
@@ -1405,43 +1261,11 @@ func (a *GLMEventAccumulator) ConsumeEvent(payload map[string]any) ([]string, st
 							arguments = embeddedArgs
 							a.Logger.Debug("使用 name 中嵌入的参数作为 arguments", "toolName", toolName)
 						}
-						// 服务端原生 read 工具的 {"urls": [...]} 参数适配：
-						// file:// / 本地路径分流为客户端 Read 工具的 file_path，
-						// 远程 URL 转为 Bash + curl；适配后工具名按需替换
-						var adaptedReadArgs map[string]any
-						var adaptedReadName string
-						if toolName == "read" {
-							available := availableToolNamesFromList(a.ToolsList)
-							if m := readToolArgsToMap(arguments); m != nil {
-								if adapted := adaptServerSideReadTool(m, available); adapted != nil {
-									adaptedReadArgs = adapted
-									// 本地路径优先走客户端 Read 工具；其次 Bash+curl；均不可用时保留 read
-									if _, hasRead := adapted["Read"]; hasRead && available["Read"] {
-										adaptedReadName = "Read"
-									} else if _, hasBash := adapted["Bash"]; hasBash && available["Bash"] {
-										adaptedReadName = "Bash"
-									}
-								}
-							}
-						}
-						if adaptedReadName != "" {
-							toolName = adaptedReadName
-						}
 						// 根据工具 schema 矫正参数类型（如字符串 "5" → 数字 5）；
 						// 无 schema 时（如 GLM 服务端原生工具）用启发式矫正
 						argsStr := "{}"
 						toolParamTypes := buildToolParamTypeMap(a.ToolsList)
-						if adaptedReadArgs != nil {
-							// read 工具参数已适配：直接使用适配结果
-							if adaptedReadName != "" {
-								argsStr = tools.SafeJSONDumpsCompact(adaptedReadArgs[adaptedReadName])
-							} else {
-								argsStr = tools.SafeJSONDumpsCompact(adaptedReadArgs)
-							}
-							a.Logger.Info("read 工具参数已适配",
-								"target", adaptedReadName,
-								"original", tools.SafeJSONDumpsCompact(arguments))
-						} else if s, ok := arguments.(string); ok {
+						if s, ok := arguments.(string); ok {
 							// string 类型：先解析为 map，矫正后再序列化
 							var parsed map[string]any
 							if err := sonic.UnmarshalString(s, &parsed); err != nil || parsed == nil {
