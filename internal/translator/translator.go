@@ -20,6 +20,7 @@ package translator
 import (
 	"fmt"
 	"log/slog"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -676,7 +677,6 @@ func availableToolNamesFromList(toolsList []map[string]any) map[string]bool {
 //   - file:// 或本地路径 → 转成客户端本地路径（file:///a/b → /a/b、a/b → a/b）
 //   - http(s) URL      → 保留原样
 //   - 无效值（空串/占位符）→ 丢弃
-//
 // 分流后生成一个参数 map，供后续按客户端工具 schema 再矫正。
 func adaptServerSideReadTool(args map[string]any, availableToolNames map[string]bool) map[string]any {
 	if args == nil {
@@ -695,16 +695,15 @@ func adaptServerSideReadTool(args map[string]any, availableToolNames map[string]
 	var remoteURLs []string
 	for _, u := range urls {
 		u = strings.TrimSpace(u)
-		if u == "" || isPlaceholderRef(u) {
+		if u == "" {
 			continue
 		}
-		if isRemoteURL(u) {
+		if isLocalFileRef(u) {
+			if p := localPathFromFileRef(u); p != "" {
+				localPaths = append(localPaths, p)
+			}
+		} else {
 			remoteURLs = append(remoteURLs, u)
-			continue
-		}
-		// file:// 引用与无 scheme 的路径（绝对/相对）统一按本地路径处理
-		if p := localPathFromFileRef(u); p != "" {
-			localPaths = append(localPaths, p)
 		}
 	}
 	out := map[string]any{}
@@ -730,34 +729,36 @@ func adaptServerSideReadTool(args map[string]any, availableToolNames map[string]
 	return out
 }
 
-// isRemoteURL 判断是否为 http(s) 远程地址
-func isRemoteURL(u string) bool {
+// isLocalFileRef 判断 read 工具入参是本地文件引用（file:// 前缀或无 scheme 的路径）
+func isLocalFileRef(u string) bool {
 	l := strings.ToLower(u)
-	return strings.HasPrefix(l, "http://") || strings.HasPrefix(l, "https://")
-}
-
-// isPlaceholderRef 判断是否为模型臆造的占位值（如 "unused"），这类值应直接丢弃
-func isPlaceholderRef(u string) bool {
-	l := strings.ToLower(strings.TrimSpace(u))
-	placeholders := map[string]bool{
-		"unused": true, "none": true, "null": true, "n/a": true, "na": true,
-		"xxx": true, "xxxx": true, "test": true, "example": true,
-		"url": true, "urls": true, "path": true, "file": true, "string": true,
+	if strings.HasPrefix(l, "file://") || strings.HasPrefix(l, "file:") {
+		return true
 	}
-	return placeholders[l]
+	if strings.HasPrefix(l, "http://") || strings.HasPrefix(l, "https://") {
+		return false
+	}
+	if parsed, err := url.Parse(u); err == nil {
+		if parsed.Scheme != "" && parsed.Opaque == "" && parsed.Host == "" {
+			// 单字母 scheme（如 c:/foo）按 Windows 盘符路径处理
+			return len(parsed.Scheme) == 1
+		}
+	}
+	// 无 scheme：可能是相对/绝对路径，也可能只是占位符；包含路径分隔符才算路径
+	return strings.ContainsRune(u, '/') || strings.ContainsRune(u, '\\')
 }
 
 // localPathFromFileRef 把 file:// 引用转换为本地路径（file:///a/b → /a/b）
 func localPathFromFileRef(u string) string {
 	if strings.HasPrefix(u, "file://") {
 		p := strings.TrimPrefix(u, "file://")
-		// file:///a/b 保留根斜杠；file://host/a/b 去掉 host 部分
-		if !strings.HasPrefix(p, "/") {
-			if idx := strings.Index(p, "/"); idx >= 0 {
-				p = p[idx:]
-			}
+		// file:///a/b 与 file://localhost/a/b 两种形式
+		if !strings.HasPrefix(p, "/") && strings.Contains(p, "/") {
+			// host 形式：去掉 host 部分
+			idx := strings.Index(p, "/")
+			p = p[idx:]
 		}
-		return filepath.ToSlash(p)
+		return filepath.ToSlash(strings.TrimPrefix(p, "/"))
 	}
 	if strings.HasPrefix(u, "file:") {
 		return filepath.ToSlash(strings.TrimPrefix(u, "file:"))
